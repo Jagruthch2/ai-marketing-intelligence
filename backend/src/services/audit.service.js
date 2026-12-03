@@ -2,7 +2,7 @@
 //
 // runAudit returns a PUBLIC report. It never contains raw HTML bodies, response headers, redirect
 // chains or resolved IP addresses. An initial-crawl failure throws an AuditError (the API maps it to
-// an HTTP status) and OpenAI is not called. An AI failure never fails the audit: the report keeps all
+// an HTTP status) and Gemini is not called. An AI failure never fails the audit: the report keeps all
 // deterministic results and carries an AI result with status "unavailable" or "failed".
 import { crawlWebsite } from './crawler.service.js';
 import { analyzeSeo, SEO_METRIC_IDS } from './seo.service.js';

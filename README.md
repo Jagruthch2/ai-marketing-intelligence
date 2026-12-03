@@ -2,11 +2,11 @@
 
 Crawls a product website, measures SEO metrics, computes a deterministic SEO score and (in later stages) uses an LLM to write prioritised marketing recommendations.
 
-**Current status: Stage 5 (audit API and OpenAI recommendations).** The backend has a safe HTTP service, a robots-aware BFS crawler, five deterministic SEO metrics, a weighted scoring service and `POST /api/audit`, which also asks OpenAI for prioritised recommendations. The React dashboard for the audit is not built yet.
+**Current status: Stage 5 (audit API and Gemini recommendations).** The backend has a safe HTTP service, a robots-aware BFS crawler, five deterministic SEO metrics, a weighted scoring service and `POST /api/audit`, which also asks Google Gemini for prioritised recommendations. The React dashboard for the audit is not built yet.
 
 ## Audit API
 
-`POST /api/audit` crawls the site (one audit at a time), computes the five metrics and the overall score with deterministic code, then asks OpenAI to write recommendations from those results. **The model never calculates or changes a metric or the score.**
+`POST /api/audit` crawls the site (one audit at a time), computes the five metrics and the overall score with deterministic code, then asks Google Gemini to write recommendations from those results. **The model never calculates or changes a metric or the score.**
 
 Request body (any extra property is rejected with 400; crawl limits, models and prompts are not caller-configurable):
 
@@ -62,7 +62,7 @@ Raw HTML, response headers and redirect chains are never returned.
 | `504` | The start URL (or the crawl deadline before any page was analysed) timed out |
 | `500` | Unexpected internal error (no stack trace is returned) |
 
-Error bodies look like `{ "error": "message", "code": "MACHINE_CODE" }`. If the client disconnects, the crawl is cancelled and OpenAI is not called.
+Error bodies look like `{ "error": "message", "code": "MACHINE_CODE" }`. If the client disconnects, the crawl is cancelled and Gemini is not called.
 
 ### Partial results
 
@@ -75,9 +75,9 @@ A crawl that stops early (request budget, deadline, page or depth limit, HTTP 42
 | Status | Meaning |
 |--------|---------|
 | `generated` | Valid recommendations (possibly an empty list). Items that were malformed or cited unknown finding IDs are omitted and listed in `validationIssues`. |
-| `skipped` | OpenAI was not called: no actionable verified problem, or the request was cancelled. |
-| `unavailable` | OpenAI could not be used: `AI_NOT_CONFIGURED`, `AI_AUTH_FAILED`, `AI_QUOTA_EXCEEDED`, `AI_RATE_LIMITED`, `AI_TIMEOUT`, `AI_MODEL_UNAVAILABLE`, `AI_REQUEST_REJECTED`, `AI_SERVICE_ERROR`, `AI_CANCELLED`. |
-| `failed` | OpenAI answered but the output was unusable: `AI_REFUSED`, `AI_INCOMPLETE_OUTPUT`, `AI_INVALID_OUTPUT`, `AI_OUTPUT_REJECTED`. |
+| `skipped` | Gemini was not called: no actionable verified problem, or the request was cancelled. |
+| `unavailable` | Gemini could not be used: `AI_NOT_CONFIGURED`, `AI_AUTH_FAILED`, `AI_QUOTA_EXCEEDED`, `AI_RATE_LIMITED`, `AI_TIMEOUT`, `AI_MODEL_UNAVAILABLE`, `AI_REQUEST_REJECTED`, `AI_SERVICE_ERROR`, `AI_CANCELLED`. |
+| `failed` | Gemini answered but the output was unusable (`AI_REFUSED` covers safety blocking): `AI_REFUSED`, `AI_INCOMPLETE_OUTPUT`, `AI_INVALID_OUTPUT`, `AI_OUTPUT_REJECTED`. |
 
 In every non-`generated` case the metrics, score, findings and crawl evidence are still returned and `recommendations` is `[]`. No fake recommendations are ever produced. A valid `findingIds` reference only proves the finding exists in the evidence sent to the model, not that every sentence is correct.
 
@@ -88,12 +88,12 @@ Copy `backend/.env.example` to `backend/.env` (git-ignored) and set:
 | Variable | Purpose |
 |----------|---------|
 | `PORT` | Backend port (default `5000`) |
-| `OPENAI_API_KEY` | Your OpenAI API key. Backend only; never put it in the frontend or commit it. |
-| `OPENAI_MODEL` | Model name for the Responses API (the example uses `gpt-6-luna`; any model that supports Structured Outputs works) |
+| `GEMINI_API_KEY` | Your Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey). Backend only; never put it in the frontend or commit it. |
+| `GEMINI_MODEL` | Gemini model name (the example uses `gemini-3.5-flash-lite`; any model that supports structured JSON output and is available to your key works) |
 
-Without the key or model, `POST /api/audit` still works and reports `aiRecommendations.status: "unavailable"`. OpenAI requests use a 30 s timeout, a 4000-token output cap and no automatic retries.
+Without the key or model, `POST /api/audit` still works and reports `aiRecommendations.status: "unavailable"`. Gemini requests use a 30 s deadline, a 4000-token output cap (Gemini counts its internal "thinking" tokens against it) and no automatic retries. Provider error text is never returned or logged, only a safe code.
 
-To run a crawl and the deterministic analysis directly, without the API or OpenAI, from `backend/`:
+To run a crawl and the deterministic analysis directly, without the API or Gemini, from `backend/`:
 
 ```powershell
 $env:CRAWL_URL='https://example.com/'; @'
@@ -136,7 +136,7 @@ Node.js `^22.12.0`, `^24.0.0` or `>=26.0.0`, and npm. These ranges come from the
 ```powershell
 cd backend
 npm install
-copy .env.example .env   # PORT defaults to 5000; add OPENAI_API_KEY and OPENAI_MODEL for AI recommendations
+copy .env.example .env   # PORT defaults to 5000; add GEMINI_API_KEY and GEMINI_MODEL for AI recommendations
 
 cd ..\frontend
 npm install
@@ -175,5 +175,5 @@ curl http://localhost:5000/api/health
 | Variable | Default | Where | Purpose |
 |----------|---------|-------|---------|
 | `PORT` | `5000` | `backend/.env` | Backend port. If you change it, update the proxy target in `frontend/vite.config.js`. |
-| `OPENAI_API_KEY` | none | `backend/.env` | OpenAI API key for recommendations. Optional; without it the AI step reports "unavailable". |
-| `OPENAI_MODEL` | none | `backend/.env` | OpenAI model name for recommendations. |
+| `GEMINI_API_KEY` | none | `backend/.env` | Gemini API key for recommendations. Optional; without it the AI step reports "unavailable". |
+| `GEMINI_MODEL` | none | `backend/.env` | Gemini model name for recommendations. |

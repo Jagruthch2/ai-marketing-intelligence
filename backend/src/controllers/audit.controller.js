@@ -17,7 +17,7 @@ const auditRequestSchema = z.strictObject({
 
 const BUSY_RETRY_AFTER_SECONDS = 30;
 
-// Creates the POST /api/audit handler. One audit may run at a time (the crawl and the OpenAI call are
+// Creates the POST /api/audit handler. One audit may run at a time (the crawl and the Gemini call are
 // expensive); the slot belongs to this controller instance and is always released in `finally`.
 export function createAuditController({ runAudit }) {
   let auditRunning = false;

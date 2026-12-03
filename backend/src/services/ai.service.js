@@ -1,16 +1,16 @@
-// OpenAI recommendations (Stage 5).
+// Google Gemini recommendations (Stage 5).
 //
 // The model only WRITES prioritised advice. Every metric, the overall score and every finding are
 // computed by deterministic code before this module runs; the model receives them as read-only data
 // and its output is validated before it is returned. A failed AI call never throws: it returns an
 // AI result with status "unavailable" or "failed", so the caller can keep the deterministic audit.
-import OpenAI from 'openai';
+import { GoogleGenAI, FinishReason } from '@google/genai';
 import { z } from 'zod';
 import { SEO_METRIC_IDS } from './seo.service.js';
 
 export const AI_LIMITS = Object.freeze({
   requestTimeoutMs: 30_000,
-  maxOutputTokens: 4_000, // reasoning models spend part of this budget before writing the answer
+  maxOutputTokens: 4_000, // Gemini counts "thinking" tokens against this limit as well
   maxFindings: 25,
   maxFindingsChars: 12_000, // serialised size budget for the findings array
   maxFindingIdLength: 300,
@@ -68,7 +68,8 @@ const RESPONSE_JSON_SCHEMA = {
   },
 };
 
-// Local validation is the source of truth; the JSON schema above only guides the model.
+// Local validation is the source of truth; the JSON schema above only guides the model
+// (it is sent as Gemini's responseJsonSchema).
 const text = (max) => z.string().trim().min(1).max(max);
 const recommendationSchema = z.object({
   priority: z.enum(['high', 'medium', 'low']),
@@ -83,16 +84,16 @@ const envelopeSchema = z.object({ recommendations: z.array(z.unknown()) });
 
 // Safe, fixed messages. Provider error text is never copied into results (it can echo key fragments).
 const MESSAGES = {
-  AI_NOT_CONFIGURED: 'AI recommendations are unavailable because OPENAI_API_KEY or OPENAI_MODEL is not configured on the server.',
-  AI_AUTH_FAILED: 'AI recommendations are unavailable because the OpenAI credentials were rejected.',
-  AI_QUOTA_EXCEEDED: 'AI recommendations are unavailable because the OpenAI account has no remaining credits or quota.',
-  AI_RATE_LIMITED: 'AI recommendations are unavailable because the OpenAI rate limit was reached. Try again later.',
-  AI_TIMEOUT: 'AI recommendations are unavailable because the OpenAI request timed out.',
+  AI_NOT_CONFIGURED: 'AI recommendations are unavailable because GEMINI_API_KEY or GEMINI_MODEL is not configured on the server.',
+  AI_AUTH_FAILED: 'AI recommendations are unavailable because the Gemini API key was rejected.',
+  AI_QUOTA_EXCEEDED: 'AI recommendations are unavailable because the Gemini API quota is exhausted.',
+  AI_RATE_LIMITED: 'AI recommendations are unavailable because the Gemini rate limit was reached. Try again later.',
+  AI_TIMEOUT: 'AI recommendations are unavailable because the Gemini request timed out.',
   AI_CANCELLED: 'AI recommendations were not generated because the request was cancelled.',
-  AI_MODEL_UNAVAILABLE: 'AI recommendations are unavailable because the configured OpenAI model was not found or is not accessible.',
-  AI_REQUEST_REJECTED: 'AI recommendations are unavailable because OpenAI rejected the request.',
-  AI_SERVICE_ERROR: 'AI recommendations are unavailable because the OpenAI service returned an error.',
-  AI_REFUSED: 'The AI model declined to produce recommendations for this audit.',
+  AI_MODEL_UNAVAILABLE: 'AI recommendations are unavailable because the configured Gemini model was not found or is not accessible.',
+  AI_REQUEST_REJECTED: 'AI recommendations are unavailable because Gemini rejected the request.',
+  AI_SERVICE_ERROR: 'AI recommendations are unavailable because the Gemini service returned an error.',
+  AI_REFUSED: 'Gemini declined to produce recommendations, or its safety filters blocked the response.',
   AI_INCOMPLETE_OUTPUT: 'The AI response was cut off before it was complete, so it was discarded.',
   AI_INVALID_OUTPUT: 'The AI response was not valid structured output, so it was discarded.',
   AI_OUTPUT_REJECTED: 'Every AI recommendation was rejected because it was malformed or cited evidence that was not supplied.',
@@ -162,12 +163,13 @@ function findingRank(finding) {
 }
 
 // Chooses the findings to send: verified problems first, bounded by count and serialised size.
+// A finding whose ID is missing or longer than the limit cannot be cited safely, so it is never sent;
+// it is still counted in the omitted totals so the model and the logs know evidence was left out.
 export function selectFindingsForAi(findings) {
-  const candidates = (Array.isArray(findings) ? findings : []).filter((finding) =>
-    typeof finding?.id === 'string' && finding.id.length <= AI_LIMITS.maxFindingIdLength);
-  const actionable = candidates
-    .filter((finding) => !LOW_VALUE_FINDING_CODES.has(finding.code))
-    .sort((a, b) => findingRank(a) - findingRank(b));
+  const all = Array.isArray(findings) ? findings : [];
+  const hasUsableId = (finding) => typeof finding?.id === 'string' && finding.id.length <= AI_LIMITS.maxFindingIdLength;
+  const actionableAll = all.filter((finding) => !LOW_VALUE_FINDING_CODES.has(finding?.code));
+  const actionable = actionableAll.filter(hasUsableId).sort((a, b) => findingRank(a) - findingRank(b));
 
   const selected = [];
   let size = 0;
@@ -181,16 +183,18 @@ export function selectFindingsForAi(findings) {
   }
 
   const lowValueByCode = {};
-  for (const finding of candidates) {
-    if (LOW_VALUE_FINDING_CODES.has(finding.code)) lowValueByCode[finding.code] = (lowValueByCode[finding.code] ?? 0) + 1;
+  for (const finding of all) {
+    if (LOW_VALUE_FINDING_CODES.has(finding?.code)) lowValueByCode[finding.code] = (lowValueByCode[finding.code] ?? 0) + 1;
   }
   return {
     selected,
     summary: {
-      totalFindings: Array.isArray(findings) ? findings.length : 0,
-      actionableFindings: actionable.length,
+      totalFindings: all.length,
+      actionableFindings: actionableAll.length,
       sentFindings: selected.length,
-      omittedActionableFindings: actionable.length - selected.length,
+      omittedActionableFindings: actionableAll.length - selected.length,
+      omittedForUnusableId: actionableAll.length - actionable.length,
+      omittedForCountOrSizeLimit: actionable.length - selected.length,
       uncheckedOrInconclusiveFindingsByCode: lowValueByCode,
     },
   };
@@ -241,35 +245,69 @@ Write the recommendations now, following the rules and the required JSON schema.
 }
 
 // ---------------------------------------------------------------------------
-// OpenAI call and error classification
+// Gemini call and error classification
 // ---------------------------------------------------------------------------
 
 export function readAiConfig(env = process.env) {
-  const apiKey = typeof env.OPENAI_API_KEY === 'string' ? env.OPENAI_API_KEY.trim() : '';
-  const model = typeof env.OPENAI_MODEL === 'string' ? env.OPENAI_MODEL.trim() : '';
+  const apiKey = typeof env.GEMINI_API_KEY === 'string' ? env.GEMINI_API_KEY.trim() : '';
+  const model = typeof env.GEMINI_MODEL === 'string' ? env.GEMINI_MODEL.trim() : '';
   return apiKey && model ? { apiKey, model } : null;
 }
 
-const QUOTA_ERROR_MARKERS = new Set(['insufficient_quota', 'credit_balance_exhausted', 'billing_hard_limit_reached']);
+// The SDK's ApiError message is the provider's JSON error body. It is read only to classify the
+// failure and is never copied into a result or a log line.
+function readProviderError(err) {
+  try {
+    const error = JSON.parse(err.message)?.error;
+    return {
+      reason: JSON.stringify(error?.details ?? ''),
+      message: typeof error?.message === 'string' ? error.message : '',
+    };
+  } catch {
+    return { reason: '', message: '' };
+  }
+}
 
-export function classifyOpenAiError(err) {
+// Gemini reports both per-minute rate limits and exhausted quota as HTTP 429 RESOURCE_EXHAUSTED, so
+// the split is a best-effort heuristic: daily quota or depleted prepaid credits count as quota.
+const QUOTA_PATTERN = /prepayment|credits? (?:are |is )?(?:depleted|exhausted)|spending cap/i;
+
+// callerSignal is the caller's cancellation signal. The SDK reports a cancellation and its own
+// timeout as the same AbortError, so only the caller's signal tells them apart.
+export function classifyGeminiError(err, callerSignal) {
+  if (callerSignal?.aborted) return 'AI_CANCELLED';
+  if (err?.name === 'AbortError' || err?.name === 'TimeoutError') return 'AI_TIMEOUT';
+
   const status = err?.status;
-  const code = err?.code ?? err?.error?.code;
-  const type = err?.type ?? err?.error?.type;
-  const quotaExhausted = QUOTA_ERROR_MARKERS.has(code) || QUOTA_ERROR_MARKERS.has(type);
-  if (err?.name === 'APIUserAbortError' || err?.name === 'AbortError') return 'AI_CANCELLED';
-  if (err?.name === 'APIConnectionTimeoutError' || err?.code === 'ETIMEDOUT' || err?.name === 'TimeoutError') return 'AI_TIMEOUT';
+  if (typeof status !== 'number') return 'AI_SERVICE_ERROR'; // network failure or unexpected SDK error
+  const { reason, message } = readProviderError(err);
   if (status === 401 || status === 403) return 'AI_AUTH_FAILED';
-  if (status === 429) return quotaExhausted ? 'AI_QUOTA_EXCEEDED' : 'AI_RATE_LIMITED';
-  if (quotaExhausted) return 'AI_QUOTA_EXCEEDED';
-  if (status === 404 || code === 'model_not_found') return 'AI_MODEL_UNAVAILABLE';
+  // Gemini answers an invalid API key with HTTP 400 rather than 401.
+  if (status === 400 && /API_KEY_INVALID|API key not valid|API key expired/i.test(`${reason} ${message}`)) return 'AI_AUTH_FAILED';
+  if (status === 429) return /PerDay|Daily/i.test(reason) || QUOTA_PATTERN.test(message) ? 'AI_QUOTA_EXCEEDED' : 'AI_RATE_LIMITED';
+  if (status === 404) return 'AI_MODEL_UNAVAILABLE';
+  if (status === 504) return 'AI_TIMEOUT'; // DEADLINE_EXCEEDED
   if (status >= 400 && status < 500) return 'AI_REQUEST_REJECTED';
   return 'AI_SERVICE_ERROR';
 }
 
-function findRefusal(response) {
-  return (response?.output ?? []).some((item) =>
-    item?.type === 'message' && (item.content ?? []).some((part) => part?.type === 'refusal'));
+// finishReason values that mean Gemini's safety or content policy stopped the answer.
+const SAFETY_FINISH_REASONS = new Set(['SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'RECITATION', 'IMAGE_SAFETY']);
+
+// Turns a Gemini GenerateContentResponse into either the JSON text to validate or a failed AI result.
+function readGeminiText(response) {
+  if (response?.promptFeedback?.blockReason) return { failure: aiResult('failed', 'AI_REFUSED') };
+  const candidate = response?.candidates?.[0];
+  if (!candidate) return { failure: aiResult('failed', 'AI_INVALID_OUTPUT') };
+
+  const finishReason = candidate.finishReason;
+  if (SAFETY_FINISH_REASONS.has(finishReason)) return { failure: aiResult('failed', 'AI_REFUSED') };
+  if (finishReason === 'MAX_TOKENS') return { failure: aiResult('failed', 'AI_INCOMPLETE_OUTPUT') };
+  if (finishReason && finishReason !== 'STOP') return { failure: aiResult('failed', 'AI_INVALID_OUTPUT') };
+
+  const text = response.text; // concatenated text parts of the first candidate, without thought parts
+  if (typeof text !== 'string' || text.trim() === '') return { failure: aiResult('failed', 'AI_INVALID_OUTPUT') };
+  return { text };
 }
 
 function validateRecommendations(rawText, includedFindingIds) {
@@ -322,9 +360,10 @@ function validateRecommendations(rawText, includedFindingIds) {
 }
 
 // Always resolves to an AI result and never throws. Options (internal, not user-controllable):
-//   env     environment to read OPENAI_API_KEY / OPENAI_MODEL from (default process.env)
-//   client  an OpenAI-compatible client (tests inject a fake; real calls create one with no retries)
-//   signal  AbortSignal to cancel the request
+//   env        environment to read GEMINI_API_KEY / GEMINI_MODEL from (default process.env)
+//   client     a GoogleGenAI-compatible client (tests inject a fake; real calls create one)
+//   signal     AbortSignal to cancel the request
+//   timeoutMs  request deadline override (default AI_LIMITS.requestTimeoutMs; used by tests)
 export async function generateRecommendations(evidence, options = {}) {
   const { input, includedFindingIds } = buildAiInput(evidence);
   if (includedFindingIds.size === 0) return skippedAiResult('NO_ACTIONABLE_FINDINGS');
@@ -332,29 +371,34 @@ export async function generateRecommendations(evidence, options = {}) {
   const config = readAiConfig(options.env ?? process.env);
   if (!config) return aiResult('unavailable', 'AI_NOT_CONFIGURED');
 
-  try {
-    const client = options.client ?? new OpenAI({ apiKey: config.apiKey, timeout: AI_LIMITS.requestTimeoutMs, maxRetries: 0 });
-    const response = await client.responses.create(
-      {
-        model: config.model,
-        instructions: SYSTEM_INSTRUCTIONS,
-        input: renderUserMessage(input),
-        max_output_tokens: AI_LIMITS.maxOutputTokens,
-        store: false,
-        text: { format: { type: 'json_schema', name: 'seo_recommendations', strict: true, schema: RESPONSE_JSON_SCHEMA } },
-      },
-      { signal: options.signal, timeout: AI_LIMITS.requestTimeoutMs, maxRetries: 0 },
-    );
+  const timeoutMs = options.timeoutMs ?? AI_LIMITS.requestTimeoutMs;
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
 
-    if (response?.status === 'failed') return aiResult('unavailable', 'AI_SERVICE_ERROR');
-    if (findRefusal(response)) return aiResult('failed', 'AI_REFUSED');
-    if (response?.status === 'incomplete') return aiResult('failed', 'AI_INCOMPLETE_OUTPUT');
-    if (typeof response?.output_text !== 'string' || response.output_text.trim() === '') return aiResult('failed', 'AI_INVALID_OUTPUT');
-    return validateRecommendations(response.output_text, includedFindingIds);
+  try {
+    // attempts: 1 means a single request and no automatic retries.
+    const client = options.client ?? new GoogleGenAI({
+      apiKey: config.apiKey,
+      httpOptions: { timeout: timeoutMs, retryOptions: { attempts: 1 } },
+    });
+    const response = await client.models.generateContent({
+      model: config.model,
+      contents: renderUserMessage(input),
+      config: {
+        systemInstruction: SYSTEM_INSTRUCTIONS,
+        responseMimeType: 'application/json',
+        responseJsonSchema: RESPONSE_JSON_SCHEMA,
+        maxOutputTokens: AI_LIMITS.maxOutputTokens,
+        abortSignal: signal,
+      },
+    });
+
+    const { text, failure } = readGeminiText(response);
+    return failure ?? validateRecommendations(text, includedFindingIds);
   } catch (err) {
-    const code = classifyOpenAiError(err);
+    const code = classifyGeminiError(err, options.signal);
     // Log only the safe code and HTTP status: provider messages can contain parts of the API key.
-    console.error(`OpenAI request failed: ${code}${err?.status ? ` (HTTP ${err.status})` : ''}`);
+    console.error(`Gemini request failed: ${code}${typeof err?.status === 'number' ? ` (HTTP ${err.status})` : ''}`);
     return aiResult('unavailable', code);
   }
 }

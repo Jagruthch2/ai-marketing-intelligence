@@ -5,13 +5,13 @@ import { createApp } from '../src/app.js';
 import { runAudit } from '../src/services/audit.service.js';
 import { crawlWebsite } from '../src/services/crawler.service.js';
 import {
-  makeCrawlReport, makeFailedCrawl, validRecommendation, fakeOpenAiClient, completedResponse,
+  makeCrawlReport, makeFailedCrawl, validRecommendation, fakeGeminiClient, completedResponse,
   GONE_FINDING_ID, RAW_BODY_MARKER,
 } from './helpers/audit-fixtures.js';
 
-const ENV = { OPENAI_API_KEY: 'sk-test', OPENAI_MODEL: 'test-model' };
+const ENV = { GEMINI_API_KEY: 'test-key', GEMINI_MODEL: 'test-model' };
 
-// An app whose crawler and OpenAI client are fakes, so no test touches the network.
+// An app whose crawler and Gemini client are fakes, so no test touches the network.
 function appWith({ crawl = async () => makeCrawlReport(), aiOptions = { env: {} } } = {}) {
   return createApp({ runAudit: (url, options) => runAudit(url, { ...options, crawl, aiOptions }) });
 }
@@ -21,7 +21,7 @@ afterEach(() => vi.restoreAllMocks());
 
 describe('POST /api/audit - success', () => {
   it('returns the structured public audit report', async () => {
-    const client = fakeOpenAiClient(() => completedResponse({ recommendations: [validRecommendation([GONE_FINDING_ID])] }));
+    const client = fakeGeminiClient(() => completedResponse({ recommendations: [validRecommendation([GONE_FINDING_ID])] }));
     const res = await post(appWith({ aiOptions: { env: ENV, client } }), { url: 'https://site.test' });
 
     expect(res.status).toBe(200);
@@ -62,7 +62,7 @@ describe('POST /api/audit - success', () => {
 });
 
 describe('POST /api/audit - AI failures keep the audit', () => {
-  it('returns 200 with "unavailable" when OpenAI is not configured', async () => {
+  it('returns 200 with "unavailable" when Gemini is not configured', async () => {
     const res = await post(appWith({ aiOptions: { env: {} } }), { url: 'https://site.test' });
 
     expect(res.status).toBe(200);
@@ -71,9 +71,9 @@ describe('POST /api/audit - AI failures keep the audit', () => {
     expect(res.body.metrics).toHaveLength(5);
   });
 
-  it('returns 200 when OpenAI times out', async () => {
+  it('returns 200 when Gemini times out', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const client = fakeOpenAiClient(() => { throw Object.assign(new Error('timed out'), { name: 'APIConnectionTimeoutError' }); });
+    const client = fakeGeminiClient(() => { throw Object.assign(new Error('timed out'), { name: 'AbortError' }); });
     const res = await post(appWith({ aiOptions: { env: ENV, client } }), { url: 'https://site.test' });
 
     expect(res.status).toBe(200);
@@ -81,9 +81,9 @@ describe('POST /api/audit - AI failures keep the audit', () => {
     expect(res.body.overallScore.score).not.toBeNull();
   });
 
-  it('returns 200 when OpenAI output is invalid or cites an unknown finding', async () => {
-    const invalid = fakeOpenAiClient(() => completedResponse('not json'));
-    const unknown = fakeOpenAiClient(() => completedResponse({ recommendations: [validRecommendation(['no-such-finding'])] }));
+  it('returns 200 when Gemini output is invalid or cites an unknown finding', async () => {
+    const invalid = fakeGeminiClient(() => completedResponse('not json'));
+    const unknown = fakeGeminiClient(() => completedResponse({ recommendations: [validRecommendation(['no-such-finding'])] }));
     const first = await post(appWith({ aiOptions: { env: ENV, client: invalid } }), { url: 'https://site.test' });
     const second = await post(appWith({ aiOptions: { env: ENV, client: unknown } }), { url: 'https://site.test' });
 
@@ -127,7 +127,7 @@ describe('POST /api/audit - unsafe destinations and initial failures', () => {
   it.each(['http://127.0.0.1/', 'http://localhost/', 'http://[::1]/', 'http://10.0.0.5/', 'http://169.254.169.254/latest/meta-data'])(
     'rejects %s with 400 using the real crawler, before any network request',
     async (url) => {
-      const aiClient = fakeOpenAiClient(() => completedResponse({ recommendations: [] }));
+      const aiClient = fakeGeminiClient(() => completedResponse({ recommendations: [] }));
       const app = createApp({ runAudit: (target, options) => runAudit(target, { ...options, crawl: crawlWebsite, aiOptions: { env: ENV, client: aiClient } }) });
       const res = await post(app, { url });
 
@@ -139,8 +139,8 @@ describe('POST /api/audit - unsafe destinations and initial failures', () => {
 
   it.each([
     ['NETWORK_ERROR', 502], ['DNS_LOOKUP_FAILED', 502], ['INITIAL_HTTP_ERROR', 502], ['TIMEOUT', 504],
-  ])('maps initial failure %s to HTTP %i and does not call OpenAI', async (code, status) => {
-    const aiClient = fakeOpenAiClient(() => completedResponse({ recommendations: [] }));
+  ])('maps initial failure %s to HTTP %i and does not call Gemini', async (code, status) => {
+    const aiClient = fakeGeminiClient(() => completedResponse({ recommendations: [] }));
     const res = await post(appWith({ crawl: async () => makeFailedCrawl(code, 'Failure message.'), aiOptions: { env: ENV, client: aiClient } }), { url: 'https://site.test' });
 
     expect(res.status).toBe(status);

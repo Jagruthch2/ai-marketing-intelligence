@@ -1,4 +1,5 @@
-// Shared fixtures for the Stage 5 tests. Nothing here touches the network or OpenAI.
+// Shared fixtures for the Stage 5 tests. Nothing here touches the network or Gemini.
+import { ApiError } from '@google/genai';
 import { analyzeSeo } from '../../src/services/seo.service.js';
 import { calculateSeoScore } from '../../src/services/scoring.service.js';
 
@@ -107,24 +108,28 @@ export const validRecommendation = (findingIds, overrides = {}) => ({
   ...overrides,
 });
 
-// A minimal fake of the OpenAI client: responses.create(body, options) returns what `respond` gives.
-export function fakeOpenAiClient(respond) {
+// A minimal fake of the GoogleGenAI client: models.generateContent(params) returns what `respond` gives.
+export function fakeGeminiClient(respond) {
   const calls = [];
   return {
     calls,
-    responses: {
-      create: async (body, options) => {
-        calls.push({ body, options });
-        return respond(body, options);
+    models: {
+      generateContent: async (params) => {
+        calls.push(params);
+        return respond(params);
       },
     },
   };
 }
 
-export const completedResponse = (payload) => ({
-  status: 'completed',
-  output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(payload) }] }],
-  output_text: typeof payload === 'string' ? payload : JSON.stringify(payload),
-});
+// Mirrors the parts of a real GenerateContentResponse that the service reads.
+export const completedResponse = (payload, finishReason = 'STOP') => {
+  const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  return { candidates: [{ finishReason, content: { role: 'model', parts: [{ text }] } }], text };
+};
+
+// Builds the error the SDK throws for a non-2xx response: an ApiError whose message is the JSON body.
+export const geminiApiError = (status, error = {}) =>
+  new ApiError({ status, message: JSON.stringify({ error: { code: status, message: 'provider detail', ...error } }) });
 
 export const GONE_FINDING_ID = `broken_internal_links:${encodeURIComponent(GONE)}:http-404`;

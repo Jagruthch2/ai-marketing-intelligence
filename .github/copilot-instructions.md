@@ -4,7 +4,7 @@ Campus recruitment assignment. The app crawls a product website, measures five S
 
 ## Tech stack (do not add to it without asking)
 - Frontend: React.js (Vite), Tailwind CSS, Axios
-- Backend: Node.js, Express.js, Axios, Cheerio, Zod, OpenAI API
+- Backend: Node.js, Express.js, Axios, Cheerio, Zod, Google Gemini API (official `@google/genai` SDK)
 - Tests: Vitest, Supertest
 - MongoDB: only if explicitly requested later
 - Language: JavaScript only (no TypeScript, no Python)
@@ -46,5 +46,5 @@ Campus recruitment assignment. The app crawls a product website, measures five S
 
 ## Testing
 - Write Vitest unit tests for metric and scoring logic and Supertest tests for API routes.
-- Mock network and OpenAI calls in tests; never call real services from tests.
+- Mock network and Gemini calls in tests; never call real services from tests.
 - Cover edge cases (missing tags, boundary lengths 30/60/70/160, 4xx/5xx links, invalid URLs).

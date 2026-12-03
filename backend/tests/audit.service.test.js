@@ -1,16 +1,16 @@
 import { describe, it, expect, vi } from 'vitest';
 import { runAudit, AuditError, httpStatusForInitialFailure } from '../src/services/audit.service.js';
 import {
-  makeCrawlReport, makeFailedCrawl, validRecommendation, fakeOpenAiClient, completedResponse,
+  makeCrawlReport, makeFailedCrawl, validRecommendation, fakeGeminiClient, completedResponse,
   GONE_FINDING_ID, RAW_BODY_MARKER, ROOT, ABOUT,
 } from './helpers/audit-fixtures.js';
 
-const ENV = { OPENAI_API_KEY: 'sk-test', OPENAI_MODEL: 'test-model' };
+const ENV = { GEMINI_API_KEY: 'test-key', GEMINI_MODEL: 'test-model' };
 const audit = (crawlReport, options = {}) => runAudit('https://site.test', { crawl: async () => crawlReport, ...options });
 
 describe('runAudit', () => {
   it('combines deterministic crawl, metrics, score and AI recommendations into a public report', async () => {
-    const client = fakeOpenAiClient(() => completedResponse({ recommendations: [validRecommendation([GONE_FINDING_ID])] }));
+    const client = fakeGeminiClient(() => completedResponse({ recommendations: [validRecommendation([GONE_FINDING_ID])] }));
     const report = await audit(makeCrawlReport(), { aiOptions: { env: ENV, client } });
 
     expect(report).toMatchObject({
@@ -32,7 +32,7 @@ describe('runAudit', () => {
   });
 
   it('is deterministic: the AI result never changes metrics or the score', async () => {
-    const withAi = await audit(makeCrawlReport(), { aiOptions: { env: ENV, client: fakeOpenAiClient(() => completedResponse({ recommendations: [] })) } });
+    const withAi = await audit(makeCrawlReport(), { aiOptions: { env: ENV, client: fakeGeminiClient(() => completedResponse({ recommendations: [] })) } });
     const withoutAi = await audit(makeCrawlReport(), { aiOptions: { env: {} } });
 
     expect(withoutAi.aiRecommendations.status).toBe('unavailable');
@@ -51,7 +51,7 @@ describe('runAudit', () => {
 
   it('keeps the audit and score when the AI call fails or throws', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const failing = fakeOpenAiClient(() => { throw Object.assign(new Error('boom'), { name: 'APIConnectionTimeoutError' }); });
+    const failing = fakeGeminiClient(() => { throw Object.assign(new Error('boom'), { name: 'AbortError' }); });
     const timedOut = await audit(makeCrawlReport(), { aiOptions: { env: ENV, client: failing } });
     const thrown = await audit(makeCrawlReport(), { recommend: async () => { throw new Error('unexpected'); } });
 
@@ -76,7 +76,7 @@ describe('runAudit', () => {
     expect(recommend.mock.calls[0][0]).toMatchObject({ crawl: { status: 'partial' }, overallScore: { provisional: true } });
   });
 
-  it('throws an AuditError and does not call OpenAI when the initial crawl fails', async () => {
+  it('throws an AuditError and does not call Gemini when the initial crawl fails', async () => {
     const recommend = vi.fn();
     const failure = audit(makeFailedCrawl('TIMEOUT', 'The request timed out.'), { recommend });
 
