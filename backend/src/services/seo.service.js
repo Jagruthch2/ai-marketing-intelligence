@@ -66,7 +66,8 @@ function pageMetricBase(metricId, passingCount, failingCount, unknownCount, evid
   let score = null;
   let status = 'unavailable';
   if (evaluatedItems > 0) {
-    score = (passingCount / (evaluatedItems + unknownCount)) * 100;
+    // Unknown and unanalysed pages are reported as coverage; they are not part of the score denominator.
+    score = (passingCount / evaluatedItems) * 100;
     status = failingCount > 0 ? 'fail' : unknownCount > 0 ? 'partial' : 'pass';
   } else if (unknownCount > 0) {
     status = 'partial';
@@ -127,9 +128,10 @@ function metricTitleAndDescription(documents, unknownCount) {
   let passingCount = 0;
   const findings = [];
   const evidence = documents.map(({ page, $ }) => {
-    const titleTags = $('title').toArray();
+    // Only direct children of <head> count, so embedded SVG <title> elements are ignored.
+    const titleTags = $('head > title').toArray();
     const titleText = titleTags.length ? $(titleTags[0]).text().trim() : '';
-    const descriptions = $('meta').toArray().filter((element) => {
+    const descriptions = $('head > meta').toArray().filter((element) => {
       const name = $(element).attr('name');
       return typeof name === 'string' && name.trim().toLowerCase() === 'description';
     });
@@ -356,21 +358,32 @@ function hasNoindexDirective(value) {
   return /(?:^|[\s,;])(?:noindex|none)(?=$|[\s,;])/i.test(value);
 }
 
+// X-Robots-Tag directives that carry a value, so "name: value" is not a bot prefix.
+const X_ROBOTS_VALUE_DIRECTIVES = new Set(['unavailable_after', 'max-snippet', 'max-image-preview', 'max-video-preview']);
+
+// A leading "botname:" starts a scope that lasts until the next "botname:" prefix. Directives before
+// any prefix are global. Only global and googlebot scopes are applied by our scoring policy.
+// Limitation: repeated headers arrive comma-joined, so a global directive that follows another bot's
+// scope (e.g. "otherbot: nofollow, noindex") cannot be told apart from that bot's own directive.
 function xRobotsNoindex(value) {
   if (typeof value !== 'string') return false;
-  return value.split(',').some((part) => {
-    const colon = part.indexOf(':');
-    if (colon < 0) return hasNoindexDirective(part);
-    const bot = part.slice(0, colon).trim().toLowerCase();
-    if (bot !== 'googlebot') return false;
-    return hasNoindexDirective(part.slice(colon + 1));
-  });
+  let scope = 'global';
+  for (const part of value.split(',')) {
+    let directives = part;
+    const prefix = part.match(/^\s*([a-z0-9_.-]+)\s*:(.*)$/i);
+    if (prefix && !X_ROBOTS_VALUE_DIRECTIVES.has(prefix[1].toLowerCase())) {
+      scope = prefix[1].toLowerCase();
+      directives = prefix[2];
+    }
+    if ((scope === 'global' || scope === 'googlebot') && hasNoindexDirective(directives)) return true;
+  }
+  return false;
 }
 
 function resolveCanonical($, pageUrl) {
-  const baseHref = $('base[href]').first().attr('href');
+  const baseHref = $('head > base[href]').first().attr('href');
   const baseUrl = baseHref === undefined ? pageUrl : resolveLink(baseHref, pageUrl) ?? pageUrl;
-  const canonicalElements = $('link[rel]').toArray().filter((element) =>
+  const canonicalElements = $('head > link[rel]').toArray().filter((element) =>
     String($(element).attr('rel') ?? '').toLowerCase().split(/\s+/).includes('canonical'),
   );
   const canonicals = canonicalElements.map((element) => {
@@ -440,6 +453,7 @@ function metricIndexability(documents, unknownCount) {
     findings,
     [
       'The scoring policy applies global robots directives and Googlebot-specific directives; other bot-specific directives are not treated as global.',
+      'X-Robots-Tag scopes follow a "botname:" prefix until the next prefix. Repeated headers are joined by commas, so a global directive placed after another bot\'s directives in a joined value is ambiguous and may be missed.',
       'Canonical issues are warnings and do not change the score. A passing check does not establish that a search engine indexed the page.',
       'A noindex directive may be intentional and is not automatically a business problem.',
     ],
@@ -448,44 +462,55 @@ function metricIndexability(documents, unknownCount) {
   return metric;
 }
 
-function isSchemaContext(context) {
-  const isSchemaUrl = (value) => typeof value === 'string' && /^https?:\/\/schema\.org\/?$/i.test(value.trim());
-  if (Array.isArray(context)) return context.some(isSchemaContext);
-  if (isSchemaUrl(context)) return true;
-  if (context && typeof context === 'object') {
-    if (isSchemaUrl(context['@vocab'])) return true;
-    return Object.entries(context).some(([prefix, value]) => prefix !== '@vocab' && isSchemaUrl(value));
+// A simplified view of a JSON-LD @context. `vocab` means unqualified terms belong to Schema.org;
+// `prefixes` are declared names that map to Schema.org (e.g. "schema"). Remote contexts are never
+// fetched, so only the Schema.org context URLs and inline objects are understood.
+const NO_SCHEMA_CONTEXT = Object.freeze({ vocab: false, prefixes: Object.freeze([]) });
+const isSchemaUrl = (value) =>
+  typeof value === 'string' && /^https?:\/\/schema\.org\/?(docs\/jsonldcontext\.json)?$/i.test(value.trim());
+
+function applyContext(inherited, context) {
+  if (Array.isArray(context)) return context.reduce(applyContext, inherited);
+  if (isSchemaUrl(context)) return { ...inherited, vocab: true };
+  if (!context || typeof context !== 'object') return inherited;
+
+  let { vocab, prefixes } = inherited;
+  if ('@vocab' in context) vocab = isSchemaUrl(context['@vocab']);
+  for (const [name, value] of Object.entries(context)) {
+    if (name.startsWith('@')) continue;
+    // A prefix mapping alone never makes an unqualified term Schema.org; it only enables "name:Term".
+    prefixes = isSchemaUrl(value) ? [...new Set([...prefixes, name])] : prefixes.filter((known) => known !== name);
   }
-  return false;
+  return { vocab, prefixes };
 }
 
-function recognisedSchemaType(type, schemaContext) {
-  if (!schemaContext || typeof type !== 'string') return false;
-  if (RELEVANT_SCHEMA_TYPES.has(type)) return true;
-  const schemaType = type.match(/^https?:\/\/schema\.org\/([^/#]+)$/i)?.[1];
-  return schemaType !== undefined && RELEVANT_SCHEMA_TYPES.has(schemaType);
+function recognisedSchemaType(type, context) {
+  if (typeof type !== 'string') return false;
+  const schemaUrlType = type.match(/^https?:\/\/schema\.org\/([^/#]+)$/i)?.[1];
+  if (schemaUrlType !== undefined) return RELEVANT_SCHEMA_TYPES.has(schemaUrlType);
+  const prefixed = type.match(/^([^:/]+):([^:/]+)$/);
+  if (prefixed) return context.prefixes.includes(prefixed[1]) && RELEVANT_SCHEMA_TYPES.has(prefixed[2]);
+  return context.vocab && RELEVANT_SCHEMA_TYPES.has(type);
 }
 
-function collectJsonLdTypes(value, inheritedSchemaContext, discoveredTypes) {
+function collectJsonLdTypes(value, inheritedContext, discoveredTypes) {
   if (Array.isArray(value)) {
-    for (const item of value) collectJsonLdTypes(item, inheritedSchemaContext, discoveredTypes);
+    for (const item of value) collectJsonLdTypes(item, inheritedContext, discoveredTypes);
     return;
   }
   if (!value || typeof value !== 'object') return;
 
-  const schemaContext = value['@context'] === undefined
-    ? inheritedSchemaContext
-    : isSchemaContext(value['@context']);
+  const context = value['@context'] === undefined ? inheritedContext : applyContext(inheritedContext, value['@context']);
   const types = Array.isArray(value['@type']) ? value['@type'] : value['@type'] === undefined ? [] : [value['@type']];
   for (const type of types) {
     if (typeof type !== 'string') continue;
     discoveredTypes.push({
       type,
-      schemaOrgContext: schemaContext,
-      recognised: recognisedSchemaType(type, schemaContext),
+      schemaOrgContext: context.vocab || context.prefixes.length > 0,
+      recognised: recognisedSchemaType(type, context),
     });
   }
-  if (value['@graph'] !== undefined) collectJsonLdTypes(value['@graph'], schemaContext, discoveredTypes);
+  if (value['@graph'] !== undefined) collectJsonLdTypes(value['@graph'], context, discoveredTypes);
 }
 
 function metricStructuredData(documents, unknownCount) {
@@ -501,7 +526,7 @@ function metricStructuredData(documents, unknownCount) {
     scripts.forEach((element, index) => {
       const scriptText = $(element).text();
       try {
-        collectJsonLdTypes(JSON.parse(scriptText), false, discoveredTypes);
+        collectJsonLdTypes(JSON.parse(scriptText), NO_SCHEMA_CONTEXT, discoveredTypes);
       } catch {
         malformedScripts.push(index + 1);
         findings.push(makeFinding(id, page.url, `malformed-jsonld-${index + 1}`, 'A JSON-LD script contains malformed JSON.', 'warning', {
@@ -540,6 +565,7 @@ function metricStructuredData(documents, unknownCount) {
       `Recognised types: ${[...RELEVANT_SCHEMA_TYPES].join(', ')}.`,
       'This is limited JSON-LD readiness, not full Schema.org validation or rich-result eligibility.',
       'JSON-LD is parsed as data; scripts are never executed and remote contexts are never fetched.',
+      'Types are recognised under a Schema.org context or @vocab, as explicit Schema.org URLs, or through a declared Schema.org prefix such as schema:Product. This is not a complete JSON-LD processor.',
     ],
   );
 }

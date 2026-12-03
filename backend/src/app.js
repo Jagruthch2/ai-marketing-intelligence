@@ -1,7 +1,10 @@
 import express from 'express';
+import { createAuditRouter } from './routes/audit.routes.js';
+import { runAudit as defaultRunAudit } from './services/audit.service.js';
 
 // Builds the Express app without starting a server, so tests can import it.
-export function createApp() {
+// options.runAudit lets tests replace the audit service.
+export function createApp({ runAudit = defaultRunAudit } = {}) {
   const app = express();
   app.disable('x-powered-by');
 
@@ -11,6 +14,8 @@ export function createApp() {
   app.get('/api/health', (req, res) => {
     res.status(200).json({ status: 'ok' });
   });
+
+  app.use('/api', createAuditRouter({ runAudit }));
 
   // Unknown routes return JSON instead of Express's default HTML page.
   app.use((req, res) => {

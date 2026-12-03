@@ -129,13 +129,41 @@ describe('title and description metric', () => {
     expect(result.evidence[0].description.tagCount).toBe(2);
   });
 
+  it('ignores SVG titles in the body and metadata outside the document head', () => {
+    const html = `<html><head></head><body>
+      <svg><title>Decorative icon title that looks like page metadata</title></svg>
+      <meta name="description" content="${goodDescription}">
+      <link rel="canonical" href="https://site.test/body-canonical">
+    </body></html>`;
+    const crawl = report([page(ROOT, html)]);
+    const metadata = metric(crawl, SEO_METRIC_IDS.metadata);
+
+    expect(metadata.evidence[0].title).toMatchObject({ present: false, tagCount: 0 });
+    expect(metadata.evidence[0].description).toMatchObject({ present: false, tagCount: 0 });
+    expect(metric(crawl, SEO_METRIC_IDS.indexability).evidence[0].canonicalAnomalies).toEqual(['canonical-missing']);
+
+    const withRealTitle = metric(report([page(ROOT, `<html><head><title>${goodTitle}</title></head><body><svg><title>Icon</title></svg></body></html>`)]), SEO_METRIC_IDS.metadata);
+    expect(withRealTitle.evidence[0].title).toMatchObject({ text: goodTitle, tagCount: 1 });
+  });
+
   it('marks measurements partial when additional eligible pages were not analysed', () => {
     const result = metric(report(
       [page(ROOT, metadataHtml())],
       [{ url: 'https://site.test/deeper', sourcePages: [ROOT], analysis: 'depth-limit' }],
     ), SEO_METRIC_IDS.metadata);
 
-    expect(result).toMatchObject({ score: 50, status: 'partial', evaluatedItems: 1, passingCount: 1, unknownCount: 1 });
+    expect(result).toMatchObject({ score: 100, status: 'partial', evaluatedItems: 1, passingCount: 1, unknownCount: 1 });
+  });
+
+  it('scores passing pages over evaluated pages only; unknown pages affect coverage, not the score', () => {
+    const goodPages = Array.from({ length: 20 }, (_, index) =>
+      page(`https://site.test/p${index}`, index < 18 ? metadataHtml() : '<h1>No metadata</h1>'));
+    const unanalysed = Array.from({ length: 77 }, (_, index) => ({
+      url: `https://site.test/deep${index}`, sourcePages: [ROOT], analysis: 'page-limit',
+    }));
+    const result = metric(report(goodPages, unanalysed), SEO_METRIC_IDS.metadata);
+
+    expect(result).toMatchObject({ score: 90, status: 'fail', evaluatedItems: 20, passingCount: 18, unknownCount: 77 });
   });
 });
 
@@ -251,6 +279,20 @@ describe('indexability metric', () => {
     expect(result.findings.filter(({ code }) => code === 'noindex-directive')).toHaveLength(2);
   });
 
+  it('does not treat another bot\'s comma-separated directives as global', () => {
+    const noindexFor = (header) => metric(report([page(ROOT, '<html/>', { headers: { 'x-robots-tag': header } })]), SEO_METRIC_IDS.indexability)
+      .evidence[0].passed;
+
+    expect(noindexFor('bingbot: noindex, nofollow')).toBe(true);
+    expect(noindexFor('bingbot: nofollow, noindex')).toBe(true);
+    expect(noindexFor('bingbot: noindex, googlebot: nofollow')).toBe(true);
+    expect(noindexFor('bingbot: nofollow, googlebot: noindex')).toBe(false);
+    expect(noindexFor('nofollow, bingbot: noindex')).toBe(true);
+    expect(noindexFor('noindex, bingbot: nofollow')).toBe(false);
+    expect(noindexFor('googlebot: nofollow, noindex')).toBe(false);
+    expect(noindexFor('unavailable_after: Wed, 25 Jun 2036 15:00:00 PST')).toBe(true);
+  });
+
   it('resolves canonical URLs against the first usable HTML base and treats canonical anomalies as warnings', () => {
     const result = metric(report([
       page(ROOT, '<base href="/canonical/"><link rel="canonical" href="page">'),
@@ -308,6 +350,23 @@ describe('structured data metric', () => {
     expect(result).toMatchObject({ score: 100, status: 'pass' });
     expect(result.evidence[0].malformedScripts).toEqual([1]);
     expect(result.findings).toEqual([expect.objectContaining({ code: 'malformed-jsonld-1', severity: 'warning' })]);
+  });
+
+  it('recognises Schema.org types by context, explicit URL or declared prefix, but not by a prefix mapping alone', () => {
+    const recognisedFor = (jsonLd) => metric(
+      report([page(ROOT, `<script type="application/ld+json">${JSON.stringify(jsonLd)}</script>`)]),
+      SEO_METRIC_IDS.structuredData,
+    ).evidence[0].recognisedTypes;
+
+    expect(recognisedFor({ '@context': 'http://schema.org/', '@type': 'Product' })).toEqual(['Product']);
+    expect(recognisedFor({ '@context': ['https://schema.org', { '@language': 'en' }], '@type': 'Service' })).toEqual(['Service']);
+    expect(recognisedFor({ '@type': 'https://schema.org/Organization' })).toEqual(['https://schema.org/Organization']);
+    expect(recognisedFor({ '@context': { schema: 'https://schema.org/' }, '@type': 'schema:Product' })).toEqual(['schema:Product']);
+    expect(recognisedFor({ '@context': { schema: 'https://schema.org/' }, '@type': 'Product' })).toEqual([]);
+    expect(recognisedFor({ '@context': { s: 'https://schema.org/' }, '@type': 'schema:Product' })).toEqual([]);
+    expect(recognisedFor({ '@context': { '@vocab': 'https://example.com/ns#' }, '@type': 'Product' })).toEqual([]);
+    expect(recognisedFor({ '@context': 'https://schema.org', '@graph': [{ '@context': { '@vocab': 'https://example.com/ns#' }, '@type': 'Product' }] })).toEqual([]);
+    expect(recognisedFor({ '@type': 'Product' })).toEqual([]);
   });
 
   it('documents the limited readiness scope and reports missing relevant entities', () => {
