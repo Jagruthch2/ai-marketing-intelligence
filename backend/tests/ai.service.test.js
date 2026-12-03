@@ -56,6 +56,21 @@ describe('generateRecommendations - request construction', () => {
     expect(JSON.stringify(params)).not.toContain(ENV.GEMINI_API_KEY.trim());
   });
 
+  it('declares the recommendation limits to the model in both the provider schema and the prompt', async () => {
+    const client = fakeGeminiClient(() => completedResponse({ recommendations: [] }));
+    await run(client);
+
+    const { responseJsonSchema: schema, systemInstruction } = client.calls[0].config;
+    const list = schema.properties.recommendations;
+    expect(list.maxItems).toBe(AI_LIMITS.maxRecommendations);
+    expect(list.items.properties.actionableSteps).toMatchObject({ minItems: 1, maxItems: 6 });
+    expect(list.items.properties.findingIds).toMatchObject({ minItems: 1, maxItems: 10 });
+    expect(list.items.properties.priority.enum).toEqual(['high', 'medium', 'low']);
+    expect(list.items.properties.estimatedEffort.enum).toEqual(['low', 'medium', 'high']);
+    expect(systemInstruction).toContain('Cite only 1 to 3 representative IDs');
+    expect(systemInstruction).toContain('title at most 150 characters');
+  });
+
   it('keeps website text inside the data block and escapes marker characters', async () => {
     const evidence = makeEvidence();
     evidence.findings.push({
@@ -111,7 +126,7 @@ describe('selectFindingsForAi / buildAiInput', () => {
     const { selected, summary } = selectFindingsForAi(many);
 
     expect(selected.length).toBeLessThanOrEqual(AI_LIMITS.maxFindings);
-    expect(JSON.stringify(selected).length).toBeLessThanOrEqual(AI_LIMITS.maxFindingsChars + 2 * AI_LIMITS.maxFindings);
+    expect(JSON.stringify(selected).length).toBeLessThanOrEqual(AI_LIMITS.maxFindingsChars);
     expect(selected.every((entry) => entry.code === 'h1-missing')).toBe(true);
     expect(summary).toMatchObject({
       totalFindings: 120,
@@ -167,6 +182,57 @@ describe('selectFindingsForAi / buildAiInput', () => {
     const { summary } = selectFindingsForAi(Array.from({ length: 30 }, (_, index) => finding(index)));
     expect(summary).toMatchObject({ sentFindings: AI_LIMITS.maxFindings, omittedActionableFindings: 5, omittedForCountOrSizeLimit: 5, omittedForUnusableId: 0 });
   });
+
+  describe('representation across metrics', () => {
+    // Large details make the size budget, not the 25-finding cap, the limiting factor.
+    const bulky = { headings: Array.from({ length: 5 }, () => 'h'.repeat(200)) };
+    const forMetric = (metricId, count, overrides = {}) => Array.from({ length: count }, (_, index) =>
+      finding(index, { metricId, id: `${metricId}:page${index}:problem`, code: 'problem', ...bulky, ...overrides }));
+
+    it('gives each affected metric a share of the budget instead of letting the first metric use it all', () => {
+      const { selected, summary } = selectFindingsForAi([
+        ...forMetric('metadata', 40),
+        ...forMetric('structured_data', 40),
+        ...forMetric('broken_internal_links', 1, { code: 'http-404' }),
+      ]);
+      const count = (metricId) => selected.filter((entry) => entry.metricId === metricId).length;
+
+      expect(selected.slice(0, 3).map((entry) => entry.metricId)).toEqual(['metadata', 'broken_internal_links', 'structured_data']);
+      expect(count('broken_internal_links')).toBe(1);
+      expect(count('structured_data')).toBeGreaterThan(0);
+      expect(Math.abs(count('metadata') - count('structured_data'))).toBeLessThanOrEqual(1);
+      expect(summary.sentFindings + summary.omittedForCountOrSizeLimit).toBe(81);
+      expect(selected.length).toBeLessThan(AI_LIMITS.maxFindings); // the size budget was the limit
+    });
+
+    it('still ranks every error above any warning, whatever the metric', () => {
+      const { selected } = selectFindingsForAi([
+        ...forMetric('metadata', 30),
+        ...forMetric('structured_data', 30),
+        ...forMetric('indexability_signals', 5, { severity: 'warning' }),
+      ]);
+
+      expect(selected.some((entry) => entry.severity === 'warning')).toBe(false);
+    });
+
+    it('keeps the serialised findings array within the budget, separators included', () => {
+      for (const length of [1, 7, 40, 200]) {
+        const { selected } = selectFindingsForAi([...forMetric('metadata', length), ...forMetric('h1_quality', length)]);
+        expect(JSON.stringify(selected).length).toBeLessThanOrEqual(AI_LIMITS.maxFindingsChars);
+        expect(selected.length).toBeLessThanOrEqual(AI_LIMITS.maxFindings);
+      }
+    });
+
+    it('is deterministic and never alters finding IDs', () => {
+      const input = [...forMetric('structured_data', 12), ...forMetric('metadata', 12), ...forMetric('h1_quality', 3)];
+      const first = selectFindingsForAi(input);
+      const second = selectFindingsForAi(structuredClone(input));
+      const inputIds = new Set(input.map((item) => item.id));
+
+      expect(second.selected).toEqual(first.selected);
+      expect(first.selected.every((entry) => inputIds.has(entry.id))).toBe(true);
+    });
+  });
 });
 
 describe('generateRecommendations - output validation', () => {
@@ -213,6 +279,68 @@ describe('generateRecommendations - output validation', () => {
 
     expect(result.recommendations).toHaveLength(5);
     expect(result.validationIssues).toEqual([expect.objectContaining({ code: 'TOO_MANY_RECOMMENDATIONS' })]);
+  });
+
+  describe('format limits', () => {
+    // Evidence with enough supplied findings to cite more than ten of them.
+    const evidenceWithFindings = (count) => {
+      const evidence = makeEvidence();
+      const ids = Array.from({ length: count }, (_, index) => `h1_quality:p${index}:h1-missing`);
+      for (const id of ids) {
+        evidence.findings.push({ id, metricId: 'h1_quality', code: 'h1-missing', severity: 'error', message: 'The page has no H1 heading.', pageUrl: ROOT });
+      }
+      return { evidence, ids };
+    };
+    const generate = (evidence, recommendations) => run(fakeGeminiClient(() => completedResponse({ recommendations })), evidence);
+
+    it('accepts a recommendation exactly at every limit the provider schema declares', async () => {
+      const probe = fakeGeminiClient(() => completedResponse({ recommendations: [] }));
+      await run(probe);
+      const properties = probe.calls[0].config.responseJsonSchema.properties.recommendations.items.properties;
+      const { evidence, ids } = evidenceWithFindings(properties.findingIds.maxItems);
+
+      const result = await generate(evidence, [validRecommendation(ids, {
+        title: 't'.repeat(150),
+        explanation: 'e'.repeat(1000),
+        actionableSteps: Array.from({ length: properties.actionableSteps.maxItems }, () => 's'.repeat(400)),
+        expectedBenefit: 'b'.repeat(500),
+      })]);
+
+      expect(result).toMatchObject({ status: 'generated', validationIssues: [] });
+      expect(result.recommendations[0].findingIds).toHaveLength(properties.findingIds.maxItems);
+    });
+
+    it('rejects recommendations over a limit and names only the invalid fields', async () => {
+      const { evidence, ids } = evidenceWithFindings(11);
+      const result = await generate(evidence, [
+        validRecommendation(ids), // 11 finding IDs, all supplied
+        validRecommendation(ids.slice(0, 2), { actionableSteps: Array.from({ length: 7 }, () => 'step'), title: 't'.repeat(151) }),
+        validRecommendation(ids.slice(0, 2), { priority: 'SECRET-MODEL-TEXT', expectedBenefit: undefined }),
+      ]);
+
+      expect(result).toMatchObject({ status: 'failed', code: 'AI_OUTPUT_REJECTED' });
+      const [tooManyIds, tooLong, badEnum] = result.validationIssues;
+      expect(tooManyIds).toMatchObject({ index: 0, code: 'INVALID_RECOMMENDATION' });
+      expect(tooManyIds.message).toContain('findingIds (too_big)');
+      expect(tooLong.message).toContain('actionableSteps (too_big)');
+      expect(tooLong.message).toContain('title (too_big)');
+      expect(badEnum.message).toContain('priority (invalid_value)');
+      expect(badEnum.message).toContain('expectedBenefit (invalid_type)');
+      expect(JSON.stringify(result)).not.toContain('SECRET-MODEL-TEXT');
+    });
+
+    it('keeps valid recommendations when another is malformed, with distinct codes for format and evidence problems', async () => {
+      const { evidence, ids } = evidenceWithFindings(11);
+      const result = await generate(evidence, [
+        validRecommendation(ids, { title: 'Too many IDs' }),
+        validRecommendation(ids.slice(0, 3), { title: 'Kept' }),
+        validRecommendation(['made-up-id'], { title: 'Unsupported evidence' }),
+      ]);
+
+      expect(result.status).toBe('generated');
+      expect(result.recommendations.map(({ title }) => title)).toEqual(['Kept']);
+      expect(result.validationIssues.map(({ index, code }) => [index, code])).toEqual([[0, 'INVALID_RECOMMENDATION'], [2, 'UNKNOWN_FINDING_ID']]);
+    });
   });
 });
 
