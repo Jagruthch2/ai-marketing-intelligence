@@ -2,7 +2,7 @@
 
 Crawls a product website, measures SEO metrics, computes a deterministic SEO score and (in later stages) uses an LLM to write prioritised marketing recommendations.
 
-**Current status: Stage 1 (project initialisation).** Only a health check exists. There is no crawling, scoring or AI functionality yet.
+**Current status: Stage 2 (URL validation, normalisation and SSRF-safety utilities).** The backend has a health check and `backend/src/utils/url.utils.js` (tested helper functions only). There is no crawling, scoring, AI functionality or audit endpoint yet.
 
 ## Structure
 
@@ -11,7 +11,7 @@ Crawls a product website, measures SEO metrics, computes a deterministic SEO sco
 
 ## Prerequisites
 
-Node.js 20 or newer and npm.
+Node.js `^22.12.0`, `^24.0.0` or `>=26.0.0`, and npm. These ranges come from the installed dependencies (Vitest 5 for the backend tests; Vite 8 for the frontend, which alone also allows `^20.19.0`). Odd-numbered releases such as 23 and 25 are not supported by Vitest 5. npm only prints a warning for an unsupported Node version unless `engine-strict` is enabled.
 
 ## Setup
 
