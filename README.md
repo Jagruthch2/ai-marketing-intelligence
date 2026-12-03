@@ -2,7 +2,7 @@
 
 Crawls a product website, measures SEO metrics, computes a deterministic SEO score and (in later stages) uses an LLM to write prioritised marketing recommendations.
 
-**Current status: Stage 2 (URL validation, normalisation and SSRF-safety utilities).** The backend has a health check and `backend/src/utils/url.utils.js` (tested helper functions only). There is no crawling, scoring, AI functionality or audit endpoint yet.
+**Current status: Stage 3B (BFS crawler).** The backend has a health check, URL utilities (`backend/src/utils/url.utils.js`), a safe fetching service (`backend/src/services/http.service.js`) and a polite BFS crawler that honours robots.txt (`backend/src/services/crawler.service.js`), all covered by tests. There are no SEO metrics, scoring, AI functionality or audit endpoint yet.
 
 ## Structure
 

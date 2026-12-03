@@ -37,7 +37,14 @@ function validateAndNormalise(url) {
   // The URL class already lowercases the host, drops default ports and resolves "." / ".." segments.
   // Path case, trailing slashes and the query string are left untouched.
   url.hash = '';
-  return url.href;
+
+  // Checked on the final string: resolving a relative link or percent-encoding characters can
+  // make the result longer than the raw input, and a removed fragment no longer counts.
+  const href = url.href;
+  if (href.length > MAX_URL_LENGTH) {
+    throw new UrlError('URL_TOO_LONG', `URL must be at most ${MAX_URL_LENGTH} characters.`);
+  }
+  return href;
 }
 
 // Validates user input and returns the normalised absolute URL. Throws UrlError if invalid.
@@ -46,6 +53,7 @@ export function normalizeUrl(input) {
     throw new UrlError('EMPTY_URL', 'URL must be a non-empty string.');
   }
   const trimmed = input.trim();
+  // Cheap guard so a huge string is never parsed. The limit is enforced again on the final URL.
   if (trimmed.length > MAX_URL_LENGTH) {
     throw new UrlError('URL_TOO_LONG', `URL must be at most ${MAX_URL_LENGTH} characters.`);
   }
@@ -81,10 +89,11 @@ export function resolveLink(href, pageUrl) {
 // ---------------------------------------------------------------------------
 
 // Initial crawl boundary: a URL is "internal" only if its normalised hostname is exactly the
-// boundary URL's hostname. Subdomains and www aliases are NOT included, so example.com and
-// www.example.com are different. Scheme and port are not compared (http vs https of the same
-// host both count as internal). This is a conservative crawl boundary, not a universal
-// definition of "internal".
+// boundary URL's hostname. Both inputs must pass normalizeUrl (http/https, no credentials,
+// length limit), otherwise the result is false. Subdomains and www aliases are NOT included,
+// so example.com and www.example.com are different. Scheme and port are not compared (http vs
+// https of the same host both count as internal). This is a conservative crawl boundary, not a
+// universal definition of "internal".
 //
 // If the first request redirects (e.g. example.com -> www.example.com), the crawler should NOT
 // silently widen the boundary. Intended Stage 3 approach: validate every redirect hop with
@@ -92,7 +101,7 @@ export function resolveLink(href, pageUrl) {
 // `boundaryUrl` for the rest of the crawl (and tell the user which host was audited).
 export function isInternalUrl(url, boundaryUrl) {
   try {
-    return new URL(url).hostname === new URL(boundaryUrl).hostname;
+    return new URL(normalizeUrl(url)).hostname === new URL(normalizeUrl(boundaryUrl)).hostname;
   } catch {
     return false;
   }
@@ -140,8 +149,10 @@ for (const [network, prefix] of BLOCKED_IPV6_INSIDE_GLOBAL) blockedRanges.addSub
 const globalUnicastV6 = new net.BlockList();
 globalUnicastV6.addSubnet('2000::', 3, 'ipv6');
 
-// True only for a well-formed, publicly routable IPv4/IPv6 address string. Fails closed:
-// anything unparseable (including zoned IPv6 like fe80::1%eth0 and non-canonical IPv4) is false.
+// True only if the string is a well-formed IP address that passes OUR conservative
+// public-destination policy, i.e. it is not in any range blocked above. This does not prove the
+// address is publicly routable or safe to contact. Fails closed: anything unparseable
+// (including zoned IPv6 like fe80::1%eth0 and non-canonical IPv4) is false.
 export function isPublicIp(ip) {
   if (typeof ip !== 'string') return false;
   const family = net.isIP(ip);
@@ -158,19 +169,17 @@ function defaultLookup(hostname) {
   return dns.lookup(hostname, { all: true, verbatim: true });
 }
 
-// Checks that a URL's host is a public destination and returns the validated addresses.
-// - IP literals are checked directly (no DNS).
+// Checks that a URL's host passes our public-destination policy and returns the checked IP
+// addresses as an array of strings, e.g. ['93.184.216.34', '2606:2800::1'] (never objects).
+// - The URL must first pass normalizeUrl (http/https, no credentials, length limit); nothing is
+//   resolved otherwise.
+// - IP literals are checked directly (no DNS) and returned as a one-element array.
 // - Hostnames are resolved, and ALL returned addresses must be public.
 // `lookup` is injectable: async (hostname) => [{ address, family }, ...]
-// Throws UrlError (INVALID_URL, BLOCKED_HOST, DNS_LOOKUP_FAILED, DNS_NO_ADDRESSES).
+// Throws UrlError: any normalizeUrl code, BLOCKED_HOST, DNS_LOOKUP_FAILED or DNS_NO_ADDRESSES.
 // Error messages deliberately do not reveal which IP a hostname resolved to.
 export async function assertPublicDestination(url, { lookup = defaultLookup } = {}) {
-  let hostname;
-  try {
-    hostname = new URL(url).hostname;
-  } catch {
-    throw new UrlError('INVALID_URL', 'URL must be absolute and well-formed.');
-  }
+  let hostname = new URL(normalizeUrl(url)).hostname;
 
   const blocked = () => new UrlError('BLOCKED_HOST', 'This host is not a public internet address and cannot be audited.');
 
@@ -182,7 +191,9 @@ export async function assertPublicDestination(url, { lookup = defaultLookup } = 
   }
 
   // Resolvers differ on "localhost", so reject it by name as well as by address.
-  if (hostname === 'localhost' || hostname.endsWith('.localhost')) throw blocked();
+  // Trailing dots are ignored because "localhost." is the same name.
+  const nameWithoutTrailingDots = hostname.replace(/\.+$/, '');
+  if (nameWithoutTrailingDots === 'localhost' || nameWithoutTrailingDots.endsWith('.localhost')) throw blocked();
 
   let results;
   try {

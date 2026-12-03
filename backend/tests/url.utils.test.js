@@ -329,3 +329,108 @@ describe('assertPublicDestination', () => {
     expect(await asyncErrorCode(assertPublicDestination('not a url', { lookup: vi.fn() }))).toBe('INVALID_URL');
   });
 });
+
+// Regression tests for issues found in review of the first Stage 2 implementation.
+describe('regression: isInternalUrl reuses normalizeUrl validation', () => {
+  const boundary = 'https://example.com/';
+
+  it.each([['ftp://example.com/file'], ['javascript://example.com/%0aalert(1)'], ['file://example.com/etc/passwd']])(
+    'returns false for a same-host URL with an unsupported protocol: %s',
+    (url) => {
+      expect(isInternalUrl(url, boundary)).toBe(false);
+    },
+  );
+
+  it('returns false for a same-host URL with embedded credentials', () => {
+    expect(isInternalUrl('https://user:pw@example.com/', boundary)).toBe(false);
+  });
+
+  it('returns false when the boundary URL is unsupported or has credentials', () => {
+    expect(isInternalUrl('https://example.com/a', 'ftp://example.com/')).toBe(false);
+    expect(isInternalUrl('https://example.com/a', 'https://user@example.com/')).toBe(false);
+  });
+
+  it('returns false for an over-long URL', () => {
+    expect(isInternalUrl(`https://example.com/${'a'.repeat(2100)}`, boundary)).toBe(false);
+  });
+
+  it('still returns true for valid same-host URLs', () => {
+    expect(isInternalUrl('http://EXAMPLE.com:80/a#frag', boundary)).toBe(true);
+  });
+});
+
+describe('regression: assertPublicDestination reuses normalizeUrl validation', () => {
+  it.each([
+    ['ftp://example.com/', 'UNSUPPORTED_PROTOCOL'],
+    ['javascript://example.com/%0aalert(1)', 'UNSUPPORTED_PROTOCOL'],
+    ['https://user:pw@example.com/', 'CREDENTIALS_NOT_ALLOWED'],
+    [`https://example.com/${'a'.repeat(2100)}`, 'URL_TOO_LONG'],
+    ['', 'EMPTY_URL'],
+    ['not a url', 'INVALID_URL'],
+  ])('rejects %s with %s before any DNS lookup', async (url, code) => {
+    const lookup = vi.fn().mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+
+    expect(await asyncErrorCode(assertPublicDestination(url, { lookup }))).toBe(code);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
+describe('regression: MAX_URL_LENGTH applies to the final normalised URL', () => {
+  const origin = 'https://example.com/'; // 20 characters
+
+  it('accepts a normalised URL of exactly 2048 characters and rejects 2049', () => {
+    expect(normalizeUrl(origin + 'a'.repeat(2028))).toHaveLength(2048);
+    expect(errorCode(() => normalizeUrl(origin + 'a'.repeat(2029)))).toBe('URL_TOO_LONG');
+  });
+
+  it('rejects input that is short but grows past the limit once percent-encoded', () => {
+    const input = origin + '\u00e9'.repeat(400); // 420 characters typed, 2420 after encoding
+    expect(input.length).toBeLessThanOrEqual(2048);
+    expect(errorCode(() => normalizeUrl(input))).toBe('URL_TOO_LONG');
+  });
+
+  it('measures the length after the fragment is removed', () => {
+    // The fragment alone would encode to 2400+ characters, but it is dropped from the final URL.
+    expect(normalizeUrl(`${origin}a#${'\u00e9'.repeat(400)}`)).toBe('https://example.com/a');
+  });
+
+  it('resolveLink returns null when the resolved URL is too long, even though base and href are each short', () => {
+    const base = `${origin}${'a'.repeat(1900)}/`;
+    const href = 'b'.repeat(200);
+
+    expect(base.length).toBeLessThanOrEqual(2048);
+    expect(href.length).toBeLessThanOrEqual(2048);
+    expect(resolveLink(href, base)).toBeNull();
+  });
+
+  it('assertPublicDestination rejects a URL that is too long once normalised', async () => {
+    const lookup = vi.fn();
+    const url = origin + '\u00e9'.repeat(400);
+
+    expect(await asyncErrorCode(assertPublicDestination(url, { lookup }))).toBe('URL_TOO_LONG');
+    expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
+describe('regression: trailing-dot localhost aliases', () => {
+  it.each([
+    ['http://localhost./'],
+    ['http://LOCALHOST./'],
+    ['http://app.localhost./'],
+    ['http://localhost../'],
+    ['http://app.localhost../'],
+  ])('rejects %s before DNS resolution', async (url) => {
+    const lookup = vi.fn().mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+
+    expect(await asyncErrorCode(assertPublicDestination(url, { lookup }))).toBe('BLOCKED_HOST');
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('does not block hostnames that merely contain or end like "localhost"', async () => {
+    const lookup = vi.fn().mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+
+    for (const url of ['http://localhost.example.com/', 'http://notlocalhost/', 'http://notlocalhost./']) {
+      expect(await assertPublicDestination(url, { lookup })).toEqual(['93.184.216.34']);
+    }
+  });
+});
