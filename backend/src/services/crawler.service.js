@@ -36,9 +36,9 @@
 //   A 429 anywhere suspends that host and ends the crawl as incomplete.
 //
 // Missing or ambiguous Content-Type: a response is analysed as HTML only if its media type is
-// text/html or application/xhtml+xml. If there is no Content-Type header, the body is read and
-// analysed only if it starts like an HTML document (<!doctype html or <html). Everything else
-// (text/plain, JSON, PDF, images, ...) is checked but never analysed.
+// text/html or application/xhtml+xml and the status is not 204/205. Empty/whitespace-only bodies
+// are not pages. If there is no Content-Type header, the body is read and analysed only if it
+// starts like an HTML document (<!doctype html or <html). Everything else is checked, not analysed.
 //
 // The raw HTML bodies in `pages[].body` are internal crawl data for the metric stage. A future
 // public API response must not return them.
@@ -60,7 +60,8 @@ export const CRAWL_LIMITS = Object.freeze({
 // The product token that robots.txt groups are matched against, e.g. "AIMarketingIntelligenceBot".
 export const ROBOTS_USER_AGENT_TOKEN = USER_AGENT.split('/')[0];
 
-const MAX_ROBOTS_BYTES = 512 * 1024; // like Google, ignore anything after the first 512 KiB
+const MAX_ROBOTS_BYTES = 512 * 1024;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const HTML_TYPES = new Set(['text/html', 'application/xhtml+xml']);
 
 // Why a destination or robots.txt request was never sent, per crawl stop reason.
@@ -97,6 +98,18 @@ export function extractLinks(html, pageUrl) {
 // Used only when a response has no Content-Type header.
 function looksLikeHtml(body) {
   return /^\s*(<!doctype\s+html|<html[\s>])/i.test(body.replace(/^\uFEFF/, '').slice(0, 1024));
+}
+
+function truncateUtf8Bytes(text, maxBytes) {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= maxBytes) return text;
+  let end = maxBytes;
+  let truncated = bytes.subarray(0, end).toString('utf8');
+  while (Buffer.byteLength(truncated, 'utf8') > maxBytes) {
+    end -= 1;
+    truncated = bytes.subarray(0, end).toString('utf8');
+  }
+  return truncated;
 }
 
 // How to read a verified 4xx/5xx response. Only 404/410 are confirmed "page is gone"; 403, 429
@@ -137,6 +150,7 @@ export async function crawlWebsite(inputUrl, options = {}) {
   const limits = { ...CRAWL_LIMITS, ...options.limits };
   const { lookup, httpClient, sleep = defaultSleep, now = Date.now } = options;
   const startedAtMs = now();
+  const deadlineAtMs = startedAtMs + limits.deadlineMs;
 
   const deadlineSignal = AbortSignal.timeout(limits.deadlineMs);
   const crawlSignal = AbortSignal.any([deadlineSignal, ...(options.signal ? [options.signal] : [])]);
@@ -224,9 +238,21 @@ export async function crawlWebsite(inputUrl, options = {}) {
     const last = lastRequestAt.get(hostname);
     if (last !== undefined) {
       const wait = last + delay - now();
-      if (wait > 0) await sleep(wait, crawlSignal);
+      if (wait > 0) {
+        const remainingDeadlineMs = deadlineAtMs - now();
+        if (wait > remainingDeadlineMs || wait > MAX_TIMER_DELAY_MS) {
+          requestStop('deadline');
+          return false;
+        }
+        await sleep(wait, crawlSignal);
+        if (crawlSignal.aborted) {
+          checkStopConditions();
+          return false;
+        }
+      }
     }
     lastRequestAt.set(hostname, now());
+    return true;
   }
 
   const skip = (code, message) => ({ allow: false, outcome: 'skipped', code, message });
@@ -258,7 +284,9 @@ export async function crawlWebsite(inputUrl, options = {}) {
         }
       }
 
-      await waitForTurn(hostname, crawlDelayMs);
+      if (!(await waitForTurn(hostname, crawlDelayMs))) {
+        return skip('CRAWL_DEADLINE_EXCEEDED', 'The required host delay exceeds the remaining crawl deadline.');
+      }
       return { allow: true };
     };
   }
@@ -310,9 +338,11 @@ export async function crawlWebsite(inputUrl, options = {}) {
     if (result.status < 200 || result.status >= 300) return disallowAll(`HTTP ${result.status}`);
     if (result.body === null) return disallowAll(result.failureCode ?? 'unreadable body');
 
-    const parser = robotsParser(robotsUrl, result.body.slice(0, MAX_ROBOTS_BYTES));
+    const parser = robotsParser(robotsUrl, truncateUtf8Bytes(result.body, MAX_ROBOTS_BYTES));
     const crawlDelaySeconds = Number(parser.getCrawlDelay(ROBOTS_USER_AGENT_TOKEN));
-    const crawlDelayMs = Number.isFinite(crawlDelaySeconds) && crawlDelaySeconds > 0 ? crawlDelaySeconds * 1000 : 0;
+    const crawlDelayMs = crawlDelaySeconds > 0
+      ? Math.min(Number.MAX_SAFE_INTEGER, crawlDelaySeconds * 1000)
+      : 0;
     return { ...summary, kind: 'rules', parser, crawlDelayMs, reason: 'robots.txt rules applied.' };
   }
 
@@ -322,11 +352,13 @@ export async function crawlWebsite(inputUrl, options = {}) {
   function judgeAnalysis(result, canAnalyse, depth) {
     const { status, contentType } = result;
     if (status >= 400) return 'http-error';
+    if (status === 204 || status === 205) return 'unexpected-status';
     if (status < 200 || status >= 300) return 'unexpected-status';
     if (contentType !== null && !HTML_TYPES.has(contentType)) return 'not-html';
     if (analysedPages.has(result.responseUrl)) return 'duplicate-page';
     if (!canAnalyse) return depth > limits.maxDepth ? 'depth-limit' : 'page-limit';
     if (result.body === null) return 'body-unavailable';
+    if (result.body.trim() === '') return 'empty-body';
     if (contentType === null && !looksLikeHtml(result.body)) return 'not-html';
     return 'analysable';
   }
@@ -372,7 +404,13 @@ export async function crawlWebsite(inputUrl, options = {}) {
       beforeRequest: createGuard({ forRobots: false }),
       // Only download bodies we will analyse; everything else is just a status check.
       shouldReadBody: ({ status, contentType, url }) =>
-        canAnalyse && status >= 200 && status < 300 && (contentType === null || HTML_TYPES.has(contentType)) && !analysedPages.has(url),
+        canAnalyse &&
+        status !== 204 &&
+        status !== 205 &&
+        status >= 200 &&
+        status < 300 &&
+        (contentType === null || HTML_TYPES.has(contentType)) &&
+        !analysedPages.has(url),
       lookup,
       httpClient,
     });
@@ -456,6 +494,7 @@ export async function crawlWebsite(inputUrl, options = {}) {
       'http-error': ['INITIAL_HTTP_ERROR', `The start URL answered HTTP ${record.status}.`],
       'not-html': ['INITIAL_NOT_HTML', 'The start URL did not return an HTML page.'],
       'body-unavailable': ['INITIAL_BODY_UNAVAILABLE', 'The start page was fetched but its body could not be read.'],
+      'empty-body': ['INITIAL_EMPTY_BODY', 'The start URL returned an empty or whitespace-only HTML body.'],
       'unexpected-status': ['INITIAL_UNEXPECTED_STATUS', `The start URL answered HTTP ${record.status}, which is not a page.`],
     };
     const [code, message] =
@@ -564,6 +603,7 @@ export async function crawlWebsite(inputUrl, options = {}) {
         httpRequests,
         robotsRequests,
         discoveredDestinations: linkRecords.length,
+        discoveredInternalLinks: linkRecords.filter((r) => r.sourcePages.length > 0).length,
         destinationsWithHttpOutcome: linkRecords.filter((r) => r.checked).length,
         analysedPages: analysedPages.size,
         untrackedLinks,

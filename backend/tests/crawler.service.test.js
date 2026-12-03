@@ -430,7 +430,7 @@ describe('crawlWebsite - overall deadline and cancellation', () => {
 
   it('returns a partial report when the deadline passes mid-crawl, listing unchecked destinations', async () => {
     const client = makeSite({ [`${SITE}/`]: links('/ok', '/stuck', '/never'), [`${SITE}/ok`]: links(), [`${SITE}/stuck`]: { hang: true } });
-    const report = await crawl(`${SITE}/`, client, { limits: { deadlineMs: 100 } });
+    const report = await crawl(`${SITE}/`, client, { limits: { deadlineMs: 100, minRequestDelayMs: 0 } });
 
     expect(report).toMatchObject({ status: 'partial', terminationReason: 'deadline' });
     expect(link(report, `${SITE}/stuck`)).toMatchObject({ outcome: 'unverified', failureCode: 'ABORTED' });
@@ -679,5 +679,64 @@ describe('crawlWebsite - failed crawls and initial-URL failures', () => {
     const report = await crawl(`${SITE}/`, stalled, { limits: { hopTimeoutMs: 40 } });
 
     expect(report).toMatchObject({ status: 'failed', failure: { code: 'INITIAL_BODY_UNAVAILABLE' } });
+  });
+});
+
+describe('crawlWebsite - page and robots edge cases', () => {
+  it('does not analyse 204, 205, empty or whitespace-only HTML responses', async () => {
+    const client = makeSite({
+      [`${SITE}/`]: links('/no-content', '/reset-content', '/empty', '/whitespace'),
+      [`${SITE}/no-content`]: { status: 204, body: links('/must-not-follow') },
+      [`${SITE}/reset-content`]: { status: 205, body: links('/must-not-follow') },
+      [`${SITE}/empty`]: { status: 200, body: '' },
+      [`${SITE}/whitespace`]: { status: 200, body: ' \n\t ' },
+    });
+    const report = await crawl(`${SITE}/`, client);
+
+    expect(report.pages.map((page) => page.url)).toEqual([`${SITE}/`]);
+    expect(link(report, `${SITE}/no-content`)).toMatchObject({ status: 204, analysis: 'unexpected-status' });
+    expect(link(report, `${SITE}/reset-content`)).toMatchObject({ status: 205, analysis: 'unexpected-status' });
+    expect(link(report, `${SITE}/empty`)).toMatchObject({ status: 200, analysis: 'empty-body' });
+    expect(link(report, `${SITE}/whitespace`)).toMatchObject({ status: 200, analysis: 'empty-body' });
+    expect(pageRequests(client)).not.toContain(`${SITE}/must-not-follow`);
+  });
+
+  it('does not start a request when a robots Crawl-delay exceeds the remaining deadline', async () => {
+    const sleep = vi.fn(async () => {});
+    const client = makeSite({
+      [`${SITE}/robots.txt`]: robots('User-agent: *\nCrawl-delay: 999999999999999999999999999999999999999999'),
+      [`${SITE}/`]: links(),
+    });
+    const report = await crawl(`${SITE}/`, client, {
+      sleep,
+      now: () => 1000,
+      limits: { deadlineMs: 100 },
+    });
+
+    expect(requested(client)).toEqual([`${SITE}/robots.txt`]);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(report).toMatchObject({
+      status: 'failed',
+      terminationReason: 'deadline',
+      failure: { stage: 'initial-url', code: 'CRAWL_DEADLINE_EXCEEDED' },
+      counts: { httpRequests: 1 },
+    });
+    expect(Number.isFinite(report.robots[0].crawlDelayMs)).toBe(true);
+  });
+
+  it('limits robots.txt parsing by UTF-8 bytes, not JavaScript string length', async () => {
+    const comment = 'é'.repeat(270_000); // fewer than 512 Ki JavaScript code units, more than 512 KiB
+    const robotsBody = `User-agent: *\nAllow: /\n#${comment}\nDisallow: /hidden`;
+    expect(robotsBody.length).toBeLessThan(512 * 1024);
+    expect(Buffer.byteLength(robotsBody)).toBeGreaterThan(512 * 1024);
+    const client = makeSite({
+      [`${SITE}/robots.txt`]: robots(robotsBody),
+      [`${SITE}/`]: links('/hidden'),
+      [`${SITE}/hidden`]: links(),
+    });
+    const report = await crawl(`${SITE}/`, client);
+
+    expect(pageRequests(client)).toContain(`${SITE}/hidden`);
+    expect(report.blockedDestinations).toEqual([]);
   });
 });

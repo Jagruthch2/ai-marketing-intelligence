@@ -2,7 +2,36 @@
 
 Crawls a product website, measures SEO metrics, computes a deterministic SEO score and (in later stages) uses an LLM to write prioritised marketing recommendations.
 
-**Current status: Stage 3B (BFS crawler).** The backend has a health check, URL utilities (`backend/src/utils/url.utils.js`), a safe fetching service (`backend/src/services/http.service.js`) and a polite BFS crawler that honours robots.txt (`backend/src/services/crawler.service.js`), all covered by tests. There are no SEO metrics, scoring, AI functionality or audit endpoint yet.
+**Current status: Stage 4 (deterministic SEO analysis and scoring).** The backend has a safe HTTP service, a robots-aware BFS crawler, five deterministic SEO metrics and a weighted scoring service. There is no audit endpoint, OpenAI integration or dashboard yet.
+
+To run a real-site crawl and print a summary without raw HTML bodies, from `backend/`:
+
+```powershell
+$env:CRAWL_URL='https://example.com/'; @'
+import { crawlWebsite } from './src/services/crawler.service.js';
+import { analyzeSeo } from './src/services/seo.service.js';
+import { calculateSeoScore } from './src/services/scoring.service.js';
+
+const crawl = await crawlWebsite(process.env.CRAWL_URL);
+const metrics = analyzeSeo(crawl);
+const score = calculateSeoScore(metrics, crawl);
+console.log(JSON.stringify({
+  requestedUrl: crawl.requestedUrl,
+  auditedHostname: crawl.auditedHostname,
+  crawlStatus: crawl.status,
+  crawlCoverage: score.crawlCoverage,
+  score: score.score,
+  scoreStatus: score.status,
+  availableOriginalWeight: score.availableOriginalWeight,
+  metrics: metrics.map(({ id, name, weight, score, status, evaluatedItems, passingCount, failingCount, unknownCount, uncheckedCount, findings }) => ({
+    id, name, weight, score, status, evaluatedItems, passingCount, failingCount, unknownCount, uncheckedCount,
+    findings: findings.map(({ id, code, subject }) => ({ id, code, subject })),
+  })),
+}, null, 2));
+'@ | node --input-type=module -
+```
+
+Automated backend tests run with `npm test`.
 
 ## Structure
 
