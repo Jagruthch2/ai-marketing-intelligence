@@ -86,7 +86,7 @@ const envelopeSchema = z.object({ recommendations: z.array(z.unknown()) });
 const MESSAGES = {
   AI_NOT_CONFIGURED: 'AI recommendations are unavailable because GEMINI_API_KEY or GEMINI_MODEL is not configured on the server.',
   AI_AUTH_FAILED: 'AI recommendations are unavailable because the Gemini API key was rejected.',
-  AI_QUOTA_EXCEEDED: 'AI recommendations are unavailable because the Gemini API quota is exhausted.',
+  AI_QUOTA_EXCEEDED: 'AI recommendations are unavailable because the Gemini API quota or prepaid credit balance is exhausted. Check billing in Google AI Studio.',
   AI_RATE_LIMITED: 'AI recommendations are unavailable because the Gemini rate limit was reached. Try again later.',
   AI_TIMEOUT: 'AI recommendations are unavailable because the Gemini request timed out.',
   AI_CANCELLED: 'AI recommendations were not generated because the request was cancelled.',
@@ -285,6 +285,8 @@ export function classifyGeminiError(err, callerSignal) {
   // Gemini answers an invalid API key with HTTP 400 rather than 401.
   if (status === 400 && /API_KEY_INVALID|API key not valid|API key expired/i.test(`${reason} ${message}`)) return 'AI_AUTH_FAILED';
   if (status === 429) return /PerDay|Daily/i.test(reason) || QUOTA_PATTERN.test(message) ? 'AI_QUOTA_EXCEEDED' : 'AI_RATE_LIMITED';
+  // Gemini answers depleted prepaid credits with HTTP 402 RESOURCE_EXHAUSTED, which is a billing problem, not a bad request.
+  if (status === 402) return 'AI_QUOTA_EXCEEDED';
   if (status === 404) return 'AI_MODEL_UNAVAILABLE';
   if (status === 504) return 'AI_TIMEOUT'; // DEADLINE_EXCEEDED
   if (status >= 400 && status < 500) return 'AI_REQUEST_REJECTED';

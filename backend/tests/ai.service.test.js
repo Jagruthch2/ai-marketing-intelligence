@@ -257,6 +257,7 @@ describe('generateRecommendations - API failures', () => {
     ['unauthenticated', keyError(401, { status: 'UNAUTHENTICATED' }), 'AI_AUTH_FAILED'],
     ['daily quota exhaustion', keyError(429, { status: 'RESOURCE_EXHAUSTED', details: [{ violations: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier' }] }] })    , 'AI_QUOTA_EXCEEDED'],
     ['depleted prepaid credits', keyError(429, { status: 'RESOURCE_EXHAUSTED', message: 'Your prepayment credits are depleted.' }), 'AI_QUOTA_EXCEEDED'],
+    ['depleted prepaid credits reported as HTTP 402', keyError(402, { status: 'RESOURCE_EXHAUSTED', message: 'Your prepayment credits are depleted. Please go to AI Studio.' }), 'AI_QUOTA_EXCEEDED'],
     ['a per-minute rate limit', keyError(429, { status: 'RESOURCE_EXHAUSTED', details: [{ violations: [{ quotaId: 'GenerateRequestsPerMinutePerProjectPerModel' }] }] }), 'AI_RATE_LIMITED'],
     ['an unknown model', keyError(404, { status: 'NOT_FOUND' }), 'AI_MODEL_UNAVAILABLE'],
     ['a rejected request', keyError(400, { status: 'INVALID_ARGUMENT' }), 'AI_REQUEST_REJECTED'],
