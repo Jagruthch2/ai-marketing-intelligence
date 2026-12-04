@@ -1,179 +1,149 @@
 # AI Marketing Intelligence Assistant
 
-Crawls a product website, measures SEO metrics, computes a deterministic SEO score and (in later stages) uses an LLM to write prioritised marketing recommendations.
+A web app that audits a public product website and turns the findings into prioritised marketing recommendations. It crawls a limited number of pages, measures five SEO metrics with fixed rules, computes a weighted score, and asks Google Gemini for recommendations based on the evidence. It is for small marketing or product teams who want a quick, explainable look at on-page SEO basics.
 
-**Current status: Stage 5 (audit API and Gemini recommendations).** The backend has a safe HTTP service, a robots-aware BFS crawler, five deterministic SEO metrics, a weighted scoring service and `POST /api/audit`, which also asks Google Gemini for prioritised recommendations. The React dashboard for the audit is not built yet.
+- **Gemini writes recommendations only.** It never calculates or alters a metric or the score; both are final before Gemini is called.
+- **The audit works without Gemini.** If the AI step is unavailable or unusable, the full deterministic report is still returned, and no substitute recommendations are invented.
 
-## Audit API
+See also [RESULTS.md](RESULTS.md) (a real audit), [DECISIONS.md](DECISIONS.md) and [AI_USAGE.md](AI_USAGE.md).
 
-`POST /api/audit` crawls the site (one audit at a time), computes the five metrics and the overall score with deterministic code, then asks Google Gemini to write recommendations from those results. **The model never calculates or changes a metric or the score.**
+## Stack
 
-Request body (any extra property is rejected with 400; crawl limits, models and prompts are not caller-configurable):
-
-```json
-{ "url": "https://example.com/" }
-```
-
-Example (PowerShell, with the backend running):
-
-```powershell
-Invoke-RestMethod -Method Post -Uri http://localhost:5000/api/audit `
-  -ContentType 'application/json' -Body '{"url":"https://example.com/"}' |
-  ConvertTo-Json -Depth 10
-```
-
-Successful response (`200`), abbreviated:
-
-```json
-{
-  "requestedUrl": "https://example.com/",
-  "auditedUrl": "https://example.com/",
-  "status": "completed",
-  "crawl": { "status": "completed", "terminationReason": "queue-exhausted", "durationMs": 1830, "counts": {}, "coverage": {} },
-  "overallScore": { "score": 85, "status": "final", "provisional": false, "contributions": [], "excludedMetrics": [] },
-  "metrics": [ { "id": "metadata", "name": "Title and meta description", "weight": 25, "score": 100, "status": "pass" } ],
-  "pages": [ { "url": "https://example.com/", "depth": 0, "status": 200, "metadata": {}, "h1": {}, "indexability": {}, "structuredData": {} } ],
-  "internalLinks": [ { "url": "https://example.com/gone", "status": 404, "result": "broken", "sourcePages": ["https://example.com/"] } ],
-  "findings": [ { "id": "broken_internal_links:...:http-404", "metricId": "broken_internal_links", "severity": "error", "message": "..." } ],
-  "aiRecommendations": {
-    "status": "generated",
-    "code": null,
-    "message": "Recommendations generated from the deterministic audit evidence.",
-    "validationIssues": [],
-    "recommendations": [
-      { "priority": "high", "title": "...", "explanation": "...", "actionableSteps": ["..."], "expectedBenefit": "...", "estimatedEffort": "low", "findingIds": ["broken_internal_links:...:http-404"] }
-    ]
-  },
-  "warnings": [],
-  "limitations": []
-}
-```
-
-Raw HTML, response headers and redirect chains are never returned.
-
-### Status codes
-
-| Code | When |
-|------|------|
-| `200` | Audit completed or **partial**, including when the AI step fails independently |
-| `400` | Invalid body, extra properties, invalid URL, or a prohibited destination (localhost, private/link-local IPs, non-default ports, credentials, non-http(s); also a start URL that redirects to one) |
-| `429` | Another audit is already running (`Retry-After: 30`); the slot is released when the audit ends, fails or the client disconnects |
-| `502` | The start URL could not be audited: DNS or network failure, HTTP error status, not HTML, blocked by robots.txt, unreadable body |
-| `504` | The start URL (or the crawl deadline before any page was analysed) timed out |
-| `500` | Unexpected internal error (no stack trace is returned) |
-
-Error bodies look like `{ "error": "message", "code": "MACHINE_CODE" }`. If the client disconnects, the crawl is cancelled and Gemini is not called.
-
-### Partial results
-
-A crawl that stops early (request budget, deadline, page or depth limit, HTTP 429 from the site) still returns `200` with `status: "partial"`. Page metrics are computed over analysed pages only (`passing / evaluated`); unanalysed pages are reported as `unknownCount` and coverage, not as failures. `overallScore.provisional` is `true` and `limitations` explains why.
-
-### AI recommendations and failure handling
-
-`aiRecommendations.status` is one of:
-
-| Status | Meaning |
-|--------|---------|
-| `generated` | Valid recommendations (possibly an empty list). Items that were malformed or cited unknown finding IDs are omitted and listed in `validationIssues`. |
-| `skipped` | Gemini was not called: no actionable verified problem, or the request was cancelled. |
-| `unavailable` | Gemini could not be used: `AI_NOT_CONFIGURED`, `AI_AUTH_FAILED`, `AI_QUOTA_EXCEEDED`, `AI_RATE_LIMITED`, `AI_TIMEOUT`, `AI_MODEL_UNAVAILABLE`, `AI_REQUEST_REJECTED`, `AI_SERVICE_ERROR`, `AI_CANCELLED`. |
-| `failed` | Gemini answered but the output was unusable (`AI_REFUSED` covers safety blocking): `AI_REFUSED`, `AI_INCOMPLETE_OUTPUT`, `AI_INVALID_OUTPUT`, `AI_OUTPUT_REJECTED`. |
-
-In every non-`generated` case the metrics, score, findings and crawl evidence are still returned and `recommendations` is `[]`. No fake recommendations are ever produced. A valid `findingIds` reference only proves the finding exists in the evidence sent to the model, not that every sentence is correct.
-
-## Configuration
-
-Copy `backend/.env.example` to `backend/.env` (git-ignored) and set:
-
-| Variable | Purpose |
-|----------|---------|
-| `PORT` | Backend port (default `5000`) |
-| `GEMINI_API_KEY` | Your Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey). Backend only; never put it in the frontend or commit it. |
-| `GEMINI_MODEL` | Gemini model name (the example uses `gemini-3.5-flash-lite`; any model that supports structured JSON output and is available to your key works) |
-
-Without the key or model, `POST /api/audit` still works and reports `aiRecommendations.status: "unavailable"`. Gemini requests use a 30 s deadline, a 4000-token output cap (Gemini counts its internal "thinking" tokens against it) and no automatic retries. Provider error text is never returned or logged, only a safe code.
-
-To run a crawl and the deterministic analysis directly, without the API or Gemini, from `backend/`:
-
-```powershell
-$env:CRAWL_URL='https://example.com/'; @'
-import { crawlWebsite } from './src/services/crawler.service.js';
-import { analyzeSeo } from './src/services/seo.service.js';
-import { calculateSeoScore } from './src/services/scoring.service.js';
-
-const crawl = await crawlWebsite(process.env.CRAWL_URL);
-const metrics = analyzeSeo(crawl);
-const score = calculateSeoScore(metrics, crawl);
-console.log(JSON.stringify({
-  requestedUrl: crawl.requestedUrl,
-  auditedHostname: crawl.auditedHostname,
-  crawlStatus: crawl.status,
-  crawlCoverage: score.crawlCoverage,
-  score: score.score,
-  scoreStatus: score.status,
-  availableOriginalWeight: score.availableOriginalWeight,
-  metrics: metrics.map(({ id, name, weight, score, status, evaluatedItems, passingCount, failingCount, unknownCount, uncheckedCount, findings }) => ({
-    id, name, weight, score, status, evaluatedItems, passingCount, failingCount, unknownCount, uncheckedCount,
-    findings: findings.map(({ id, code, subject }) => ({ id, code, subject })),
-  })),
-}, null, 2));
-'@ | node --input-type=module -
-```
-
-Automated backend tests run with `npm test`.
-
-## Structure
-
-- `backend/` - Node.js + Express API (ES modules, Vitest + Supertest tests)
-- `frontend/` - React + Vite + Tailwind CSS
-
-## Prerequisites
-
-Node.js `^22.12.0`, `^24.0.0` or `>=26.0.0`, and npm. These ranges come from the installed dependencies (Vitest 5 for the backend tests; Vite 8 for the frontend, which alone also allows `^20.19.0`). Odd-numbered releases such as 23 and 25 are not supported by Vitest 5. npm only prints a warning for an unsupported Node version unless `engine-strict` is enabled.
+React 19, Vite, Tailwind CSS and Axios (frontend); Node.js, Express 5, Axios, Cheerio, Zod and robots-parser (backend); Google Gemini via `@google/genai`; Vitest, Supertest and React Testing Library for tests. No database.
 
 ## Setup
 
-```powershell
-cd backend
-npm install
-copy .env.example .env   # PORT defaults to 5000; add GEMINI_API_KEY and GEMINI_MODEL for AI recommendations
+**Prerequisites:** npm and Node.js `^22.12.0`, `^24.0.0` or `>=26.0.0` (backend `engines`; Vitest 5 does not support odd releases such as 23 or 25). Checked on Node 26.14.0.
 
-cd ..\frontend
-npm install
-```
-
-## Run (two terminals)
+Run every command from the repository root (it works the same in PowerShell, cmd and bash):
 
 ```powershell
-# Terminal 1 - backend on http://localhost:5000
-cd backend
-npm run dev        # or: npm start
-
-# Terminal 2 - frontend on http://localhost:5173
-cd frontend
-npm run dev
+npm --prefix backend ci
+npm --prefix frontend ci
+copy backend\.env.example backend\.env     # macOS/Linux: cp backend/.env.example backend/.env
 ```
 
-Open http://localhost:5173. The page should show "Backend connected". The Vite dev server proxies `/api` requests to `http://localhost:5000`.
+`backend/.env` is git-ignored; never commit it.
 
-## Test
+| Variable | Purpose |
+|----------|---------|
+| `PORT` | Backend port, default `5000`. If changed, update the proxy in `frontend/vite.config.js`. |
+| `GEMINI_API_KEY` | Key from [Google AI Studio](https://aistudio.google.com/apikey). Backend only. |
+| `GEMINI_MODEL` | Model name (`.env.example` uses `gemini-3.5-flash-lite`); it must support structured JSON output. |
+
+Both Gemini variables are needed for recommendations; without them the audit still runs and the AI status is `unavailable`. Each Gemini call has a 30 s deadline, a 4000-token output cap and no retries. It is made only when at least one actionable finding exists: an error or a warning, excluding "not checked" and "inconclusive" notices. Tests never call Gemini.
+
+## Run
 
 ```powershell
-cd backend
-npm test
+npm --prefix backend run dev       # terminal 1: http://localhost:5000  (or: npm --prefix backend start)
+npm --prefix frontend run dev      # terminal 2: http://localhost:5173
 ```
 
-## Verify the health endpoint manually
+The Vite dev server proxies `/api` to the backend. `GET /api/health` returns `{"status":"ok"}`.
+
+**Using the dashboard:** open http://localhost:5173, enter a full public URL such as `https://example.com/`, and choose **Run Audit**. An audit can take up to about 2.5 minutes (120 s crawl plus a 30 s Gemini call); **Cancel** stops the crawl and skips Gemini. Results show the score (marked *Provisional* and *Partial crawl* where relevant), metric cards, recommendations, evidence and methodology.
+
+## Test, lint, build
 
 ```powershell
-curl http://localhost:5000/api/health
-# {"status":"ok"}
+npm --prefix backend test              # 452 tests (network and Gemini mocked)
+npm --prefix frontend test             # 23 tests
+npm --prefix frontend run lint
+npm --prefix frontend run build        # output in frontend/dist
 ```
 
-## Environment variables
+Last run (2026-12-04): all four passed.
 
-| Variable | Default | Where | Purpose |
-|----------|---------|-------|---------|
-| `PORT` | `5000` | `backend/.env` | Backend port. If you change it, update the proxy target in `frontend/vite.config.js`. |
-| `GEMINI_API_KEY` | none | `backend/.env` | Gemini API key for recommendations. Optional; without it the AI step reports "unavailable". |
-| `GEMINI_MODEL` | none | `backend/.env` | Gemini model name for recommendations. |
+## API
+
+`POST /api/audit` with body `{ "url": "https://example.com/" }`. Extra properties are rejected, so callers cannot set crawl limits, models or prompts. One audit runs at a time.
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://localhost:5000/api/audit `
+  -ContentType 'application/json' -Body '{"url":"https://example.com/"}' | ConvertTo-Json -Depth 10
+```
+
+The `200` response has `status` (`completed` or `partial`), `crawl`, `overallScore`, `metrics`, `pages`, `internalLinks`, `findings` (stable IDs), `aiRecommendations`, `warnings` and `limitations`. Raw HTML and headers are never returned. A real example is [results/plausible-final-audit.json](results/plausible-final-audit.json).
+
+| Code | Meaning |
+|------|---------|
+| 200 | Audit completed or partial (also when only the AI step failed) |
+| 400 | Invalid body or URL, or a prohibited destination (private/local address, non-default port, credentials, non-http(s)) |
+| 429 | Another audit is running (`Retry-After: 30`) |
+| 502 / 504 | Start URL unreachable, not HTML, blocked by robots.txt / timed out |
+| 413 / 500 | Body over 100 KB / unexpected error (no stack trace) |
+
+Errors are `{ "error": "...", "code": "..." }`.
+
+**Partial results.** If the crawl stops early (request budget, deadline, page or depth limit, HTTP 429), the response is still `200` with `status: "partial"` and a provisional score. Pages not analysed count as `unknownCount`, links not checked as `uncheckedCount`; neither is treated as a failure.
+
+**AI status** is `generated`, `skipped` (nothing actionable, or cancelled), `unavailable` (not configured, key rejected, quota or credits exhausted, rate limit, timeout, provider error) or `failed` (blocked, cut off or invalid output). Only `generated` carries recommendations. [results/plausible-ai-unavailable-audit.json](results/plausible-ai-unavailable-audit.json) is a real report whose AI step returned `unavailable` (`AI_REQUEST_REJECTED`) while the audit itself was unaffected. Later diagnosis showed depleted prepaid credits; see [AI_USAGE.md](AI_USAGE.md).
+
+## Architecture
+
+```
+React dashboard ──POST /api/audit──► Express (Zod request check, one audit at a time)
+                                          │
+                                  audit.service
+        ┌───────────────┬─────────────────┼──────────────────┐
+  crawler.service   seo.service    scoring.service      ai.service
+  (robots, BFS,     (5 metrics,    (weighted score,     (select findings → Gemini →
+   http.service)     findings)      provisional flag)    Zod + finding-ID validation)
+                                          │
+                       public report (no raw HTML) ──► dashboard
+```
+
+**Evidence sent to Gemini:** score, metric summaries, coverage, limitations and at most 25 findings, chosen errors-first and round-robin across metrics. Page text is cleaned, clipped and placed in a delimited block labelled as untrusted data.
+
+**Validation:** output is checked with Zod (at most 5 recommendations, bounded lengths), and any recommendation citing a finding ID that was not sent is dropped. A valid ID shows the finding exists, not that every sentence is accurate, so a person should review recommendations.
+
+## The five metrics and scoring
+
+| # | Metric | Weight | Passes when |
+|---|--------|-------:|-------------|
+| 1 | Title and meta description | 25 | First `<title>` is 30–60 characters and first `meta name="description"` is 70–160 characters (Unicode code points, trimmed, both non-empty) |
+| 2 | Broken internal links | 30 | Healthy: the destination's final response is HTTP 2xx. Broken: final 4xx/5xx, listed with every linking page (404/410 "confirmed missing"; 401/403, 429 and 5xx labelled separately as possibly blocking or temporary). Anything else is neither: unchecked, blocked, unverifiable, an off-host redirect, other statuses |
+| 3 | H1 heading quality | 15 | Exactly one non-empty `<h1>` |
+| 4 | Indexability signals | 20 | No applicable `noindex`/`none` in robots or Googlebot meta tags or `X-Robots-Tag`. Canonical anomalies are warnings and do not change the score |
+| 5 | Structured data readiness | 10 | At least one parsable JSON-LD entity whose type is `Organization`, `WebSite`, `WebPage`, `Product`, `SoftwareApplication`, `Service`, `Article` or `BreadcrumbList` |
+
+**Structured-data recognition.** Types are collected from top-level entities, arrays and `@graph`. A type counts only if it resolves to Schema.org: an unqualified name under a Schema.org `@context` URL or `@vocab`, a full `https://schema.org/Type` URL, or a prefix declared as Schema.org (such as `schema:Product`). Remote contexts are never fetched and scripts are parsed, not executed. This is limited readiness checking, not a JSON-LD processor or Schema.org validator.
+
+The weights are application-specific choices. They were not empirically calibrated against search rankings.
+
+- Page metrics: `passing ÷ analysed pages × 100`. Broken links: `healthy ÷ (healthy + broken) × 100` over destinations whose status was verified. Its status is `fail` if any broken link was verified; otherwise `partial` if the crawl was partial or any destination was unchecked or inconclusive; `pass` only when everything was verified healthy; `unavailable` if nothing was verified.
+- Overall: `Σ(score × weight) ÷ Σ(weights of scorable metrics)`, rounded to two decimals. A metric that cannot be scored is excluded and the rest renormalised.
+- The score is **provisional** if a metric was excluded or partial or the crawl was partial. Unanalysed pages and unchecked links sit outside the score, so quality and coverage are reported separately.
+
+## Crawl limits and scope
+
+| Limit | Value |
+|-------|-------|
+| Analysed HTML pages / tracked destinations | 20 / 500 |
+| HTTP requests (including redirects and robots.txt) | 100 |
+| Depth (start page is 0) / overall deadline | 3 / 120 s |
+| Request timeout / redirects / response size | 10 s / 5 / 2 MB |
+| Delay between requests to a host | at least 250 ms (longer `Crawl-delay` honoured) |
+
+- **Exact hostname only.** Subdomains are excluded and `www` differs from the bare domain. If the start URL redirects, the final host becomes the audited host, with a warning.
+- **Sequential, static HTML.** Pages are parsed as served, without running JavaScript. Only internal links are checked.
+- **robots.txt** for each scheme and host is fetched, then cached, before any page request to that origin, including redirect hops (product token `AIMarketingIntelligenceBot`). 404/410 means no restrictions; any other failure to verify means the host is treated as disallowed. An HTTP 429 ends the crawl as partial.
+- Tracked destinations are de-duplicated by normalised URL and keep all their source pages. Network requests can still repeat when different redirecting URLs reach the same final URL; redirect hops and robots.txt count toward the 100-request budget.
+
+## Security measures and limits
+
+URLs must be http(s) with default ports, no credentials and at most 2048 characters. `localhost` and non-public IP ranges are refused. DNS is resolved once and the connection can use only those validated addresses; redirects are followed manually and revalidated at every hop; proxy variables are ignored. The API uses a strict Zod schema, a 100 KB body limit and returns no stack traces. The API key stays in the backend and provider error text is never exposed.
+
+**This reduces SSRF risk; it is not complete protection.** The blocked ranges are a fixed list, the check relies on the host's DNS resolver and network, and there is no egress firewall. A real deployment would also need authentication, rate limiting and network-level controls.
+
+## Known limitations
+
+- **Sampling, not full coverage.** Results describe only the crawled pages.
+- **No rendering.** Client-side-rendered content is not seen; bodies are decoded as UTF-8 only.
+- **Indexability is a directive check.** It does not verify that a search engine has indexed anything.
+- **Structured data is limited.** Valid Schema.org types outside the list above, such as `BlogPosting`, are reported as "no recognised relevant type", which is different from absent or malformed markup. There is no full Schema.org validation or rich-result check.
+- **Broken-link scores depend on coverage:** a 100 describes only the destinations that were verified.
+- **Heuristics.** Length and H1 rules are guidelines, not ranking rules; no ranking improvement is promised.
+- **AI output can misread evidence** even with valid finding IDs.
+- **MVP scope.** No stored history, authentication or deployment setup; the backend does not serve `frontend/dist`.
